@@ -141,7 +141,7 @@ class LocalStreamTunnel:
         ssh_host: str,
         ssh_port: int,
         ssh_user: str,
-        ssh_private_key: Path,
+        ssh_private_key: Path | None = None,
         pod_id: str,
         bind_host: str = "127.0.0.1",
         log_fn: Callable[[str], None] = lambda _msg: None,
@@ -183,17 +183,28 @@ class LocalStreamTunnel:
             return
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(
-            hostname=self.ssh_host,
-            port=self.ssh_port,
-            username=self.ssh_user,
-            key_filename=str(self.ssh_private_key),
-            timeout=15,
-            banner_timeout=15,
-            auth_timeout=15,
-            allow_agent=False,
-            look_for_keys=False,
-        )
+        connect_kwargs: dict[str, object] = {
+            "hostname": self.ssh_host,
+            "port": self.ssh_port,
+            "username": self.ssh_user,
+            "timeout": 15,
+            "banner_timeout": 15,
+            "auth_timeout": 15,
+            "allow_agent": True,
+            "look_for_keys": True,
+        }
+        if self.ssh_private_key is not None:
+            connect_kwargs["key_filename"] = str(self.ssh_private_key)
+        try:
+            client.connect(**connect_kwargs)
+        except paramiko.PasswordRequiredException:
+            if "key_filename" not in connect_kwargs:
+                client.close()
+                raise
+            # Encrypted private key on disk: retry via ssh-agent without direct key_filename
+            fallback_kwargs = dict(connect_kwargs)
+            fallback_kwargs.pop("key_filename", None)
+            client.connect(**fallback_kwargs)
         transport = client.get_transport()
         if transport is None:
             client.close()
@@ -483,8 +494,6 @@ def ensure_tunnel_for_pod(
     if not pod.public_ip or not pod.ssh_port:
         return None
     priv_key = cfg.ssh.resolve_private_key()
-    if priv_key is None:
-        return None
 
     with _TUNNEL_LOCK:
         if _ACTIVE_TUNNEL is not None and _ACTIVE_TUNNEL.is_running() and _ACTIVE_TUNNEL.pod_id == pod.pod_id:

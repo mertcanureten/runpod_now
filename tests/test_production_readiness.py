@@ -777,6 +777,8 @@ def test_auto_pair_moonlight_retries_pin_and_verifies_auth_and_payload(tmp_path:
     def handler(req: httpx.Request) -> httpx.Response:
         nonlocal get_pin_calls
         if req.url.path == "/api/clients/list":
+            if len(pin_attempts) >= 2:
+                return httpx.Response(200, json={"named_certs": [{"name": "mac-test-client"}]})
             return httpx.Response(200, json={"named_certs": []})
         if req.url.path == "/serverinfo":
             return httpx.Response(200, text="<root/>")
@@ -1476,6 +1478,8 @@ def test_auto_pair_moonlight_legacy_fallback_without_get_pin(tmp_path: Path) -> 
 
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/api/clients/list":
+            if sent_payloads:
+                return httpx.Response(200, json={"named_certs": [{"name": "legacy-client"}]})
             return httpx.Response(200, json={"named_certs": []})
         if req.url.path == "/serverinfo":
             return httpx.Response(200, text="<root/>")
@@ -1628,3 +1632,93 @@ def test_local_stream_tunnel_relays_tcp_and_udp_bidirectionally(tmp_path: Path) 
         udp_cli.close()
         t_up.join(timeout=2.0)
         t_down.join(timeout=2.0)
+
+
+def test_local_stream_tunnel_retries_with_ssh_agent_when_key_encrypted(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import paramiko
+
+    calls: list[dict] = []
+
+    class _FakeTransport:
+        sock = None
+
+        def set_keepalive(self, _n: int) -> None:
+            return None
+
+        def is_active(self) -> bool:
+            return True
+
+    class _FakeSSHClient:
+        def set_missing_host_key_policy(self, _policy) -> None:
+            return None
+
+        def connect(self, **kwargs) -> None:
+            calls.append(dict(kwargs))
+            if "key_filename" in kwargs:
+                raise paramiko.PasswordRequiredException("Private key file is encrypted")
+
+        def get_transport(self):
+            return _FakeTransport()
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(paramiko, "SSHClient", _FakeSSHClient)
+
+    tunnel = LocalStreamTunnel(
+        ssh_host="205.196.17.108",
+        ssh_port=12983,
+        ssh_user="root",
+        ssh_private_key=tmp_path / "id_ed25519",
+        pod_id="pod_enc",
+    )
+    monkeypatch.setattr(tunnel, "_start_tcp_forwarders", lambda _t: None)
+    monkeypatch.setattr(tunnel, "_start_udp_relay", lambda _t: None)
+
+    tunnel.start()
+    try:
+        assert tunnel.is_running() is True
+        assert len(calls) == 2
+        assert calls[0]["key_filename"] == str(tmp_path / "id_ed25519")
+        assert calls[0]["allow_agent"] is True
+        assert "key_filename" not in calls[1]
+        assert calls[1]["allow_agent"] is True
+    finally:
+        tunnel.stop()
+
+
+def test_auto_pair_moonlight_rejects_step5_failure_when_client_not_persisted(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "Moonlight"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg = MoonlightConfig(executable_path=str(fake_exe))
+
+    proc = _FakePopenProc([None, None, 0])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/clients/list":
+            return httpx.Response(200, json={"named_certs": []})
+        if req.url.path == "/serverinfo":
+            return httpx.Response(200, text="<root/>")
+        if req.url.path == "/api/pin" and req.method == "GET":
+            return httpx.Response(200, json={"pairings": [{"id": "abcdef0123456789abcdef0123456789"}]})
+        if req.url.path == "/api/pin" and req.method == "POST":
+            return httpx.Response(200, json={"status": True})
+        return httpx.Response(404)
+
+    ok, msg = auto_pair_moonlight(
+        "205.196.17.108:12985",
+        cfg,
+        sunshine_web_url="https://205.196.17.108:12986",
+        sunshine_user="gamer",
+        sunshine_password="pw",
+        pin="5555",
+        client_name="mac-client",
+        popen_fn=lambda *_a, **_kw: proc,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+    )
+    assert ok is False
+    assert "NAT" in msg or "kaydedilmedi" in msg

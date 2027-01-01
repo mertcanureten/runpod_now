@@ -422,9 +422,33 @@ def auto_pair_moonlight(
                 combined = f"{out or ''}\n{err or ''}".strip()
                 low = combined.lower()
                 already_paired = "already paired" in low or "zaten eşleştirildi" in low
-                if (pin_accepted and rc == 0) or already_paired:
+                if already_paired:
                     return True, f"Moonlight otomatik eşleştirildi ({host})"
-                if rc == 0 and sunshine_web_url:
+                if pin_accepted and rc == 0:
+                    if not sunshine_web_url or not sunshine_ready:
+                        return True, f"Moonlight otomatik eşleştirildi ({host})"
+                    confirmed = False
+                    for attempt in range(2):
+                        ok_list, after_clients = _list_sunshine_clients(
+                            client,
+                            sunshine_web_url,
+                            sunshine_user,
+                            sunshine_password,
+                        )
+                        if not ok_list:
+                            confirmed = True
+                            break
+                        if (
+                            target_client_name in after_clients
+                            or len(after_clients) > len(initial_clients)
+                        ):
+                            confirmed = True
+                            break
+                        if attempt == 0:
+                            sleep_fn(0.4)
+                    if confirmed:
+                        return True, f"Moonlight otomatik eşleştirildi ({host})"
+                elif rc == 0 and sunshine_web_url:
                     ok_list, after_clients = _list_sunshine_clients(
                         client,
                         sunshine_web_url,
@@ -446,9 +470,13 @@ def auto_pair_moonlight(
                     log_err
                     or combined
                     or (
-                        "Moonlight eşleştirmeyi tamamlamadı (PIN onaylanmadı)"
-                        if rc == 0
-                        else f"exit={rc}"
+                        "Moonlight eşleştirme adımı tamamlanamadı (istemci Sunshine listesine kaydedilmedi)"
+                        if (rc == 0 and pin_accepted)
+                        else (
+                            "Moonlight eşleştirmeyi tamamlamadı (PIN onaylanmadı)"
+                            if rc == 0
+                            else f"exit={rc}"
+                        )
                     )
                 )
                 break
