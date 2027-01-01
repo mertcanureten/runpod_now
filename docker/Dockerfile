@@ -4,7 +4,7 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video,graphics \
     TZ=Europe/Istanbul \
     WORKSPACE_DIR=/workspace \
     STEAM_LIBRARY_DIR=/workspace/steam \

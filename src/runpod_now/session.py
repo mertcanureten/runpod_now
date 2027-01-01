@@ -311,6 +311,42 @@ class SessionManager:
             f"Pod {pod_id} did not expose public IP/SSH port within {timeout_sec}s (last={last_pod})"
         )
 
+    def _make_ssh_abort_check(self, pod_id: str) -> Callable[[], str | None]:
+        """Return a throttled check that detects container crash loops during SSH wait."""
+        started_at = time.monotonic()
+        last_poll: float = -1e9
+        max_uptime_seen: int = -1
+
+        def check() -> str | None:
+            nonlocal last_poll, max_uptime_seen
+            now = time.monotonic()
+            if (now - last_poll) < 9.0:
+                return None
+            last_poll = now
+            try:
+                remote = self.provider.get_pod(pod_id)
+            except Exception:
+                return None
+            if remote is None or remote.status.upper() in TERMINATED_STATUSES:
+                status_label = remote.status if remote is not None else "silinmiş"
+                return f"Pod {pod_id} SSH beklenirken kapandı ({status_label})."
+            if remote.uptime_seconds is not None:
+                if max_uptime_seen >= 3 and remote.uptime_seconds < max_uptime_seen:
+                    return (
+                        f"Pod {pod_id} konteyneri yeniden başladı "
+                        f"(crash loop: uptime {max_uptime_seen}s -> {remote.uptime_seconds}s)."
+                    )
+                if remote.uptime_seconds > max_uptime_seen:
+                    max_uptime_seen = remote.uptime_seconds
+                if remote.uptime_seconds <= 5 and (now - started_at) >= 30.0:
+                    return (
+                        f"Pod {pod_id} konteyneri {int(now - started_at)}s boyunca kararlı başlayamadı "
+                        f"(uptime={remote.uptime_seconds}s)."
+                    )
+            return None
+
+        return check
+
     def _detect_tailscale_ip(self, transport: RemoteTransport) -> str | None:
         res = transport.run("cat /tmp/runpod_now_tailscale_ip 2>/dev/null || true", timeout_sec=10)
         for line in res.stdout.splitlines():
@@ -754,8 +790,16 @@ class SessionManager:
                 try:
                     transport = self.transport_factory(pod, self.config)
                     try:
-                        self.log(f"SSH bağlantısı kuruluyor ({pod.public_ip}:{pod.ssh_port})...")
-                        transport.wait_ready(timeout_sec=min(self.config.ssh.ready_timeout_sec, 150))
+                        dc_suffix = f" · {pod.datacenter_id}" if pod.datacenter_id else ""
+                        self.log(f"SSH bağlantısı kuruluyor ({pod.public_ip}:{pod.ssh_port}{dc_suffix})...")
+                        ssh_timeout = min(self.config.ssh.ready_timeout_sec, 90)
+                        if isinstance(transport, ParamikoTransport):
+                            transport.wait_ready(
+                                timeout_sec=ssh_timeout,
+                                abort_check=self._make_ssh_abort_check(pod.pod_id),
+                            )
+                        else:
+                            transport.wait_ready(timeout_sec=ssh_timeout)
                         ts_ip = self._detect_tailscale_ip(transport)
                         if ts_ip:
                             pod.tailscale_ip = ts_ip

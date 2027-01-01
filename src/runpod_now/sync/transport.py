@@ -6,7 +6,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 import paramiko
 
@@ -64,14 +64,26 @@ class ParamikoTransport:
             "timeout": self.connect_timeout_sec,
             "banner_timeout": self.connect_timeout_sec,
             "auth_timeout": self.connect_timeout_sec,
+            "allow_agent": True,
+            "look_for_keys": True,
         }
         if self.private_key_path is not None:
             kwargs["key_filename"] = str(self.private_key_path)
-        client.connect(**kwargs)
+        try:
+            client.connect(**kwargs)
+        except paramiko.PasswordRequiredException:
+            if "key_filename" not in kwargs:
+                raise
+            fallback_kwargs = {k: v for k, v in kwargs.items() if k != "key_filename"}
+            client.connect(**fallback_kwargs)
         self._client = client
         return client
 
-    def wait_ready(self, timeout_sec: int = 300) -> None:
+    def wait_ready(
+        self,
+        timeout_sec: int = 300,
+        abort_check: Callable[[], str | None] | None = None,
+    ) -> None:
         """Poll SSH until the container boots and accepts commands."""
         deadline = time.monotonic() + max(5, timeout_sec)
         last_err: Exception | None = None
@@ -83,6 +95,11 @@ class ParamikoTransport:
             except Exception as exc:
                 last_err = exc
                 self.close()
+            if abort_check is not None:
+                reason = abort_check()
+                if reason:
+                    self.close()
+                    raise RuntimeError(reason)
             time.sleep(3.0)
         raise TimeoutError(
             f"SSH did not become ready on {self.host}:{self.port} within {timeout_sec}s: {last_err}"

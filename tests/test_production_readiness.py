@@ -1958,3 +1958,87 @@ def test_auto_pair_moonlight_unpairs_stale_clients_before_pairing(tmp_path: Path
     assert "otomatik eşleştirildi" in msg
     assert events == ["unpair_all", "popen_pair", "post_pin"]
     assert len(clients_state) == 1
+
+
+def test_dockerfile_and_entrypoint_crash_loop_hardening() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    dockerfile = (repo_root / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    assert "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video,graphics" in dockerfile
+    assert "NVIDIA_DRIVER_CAPABILITIES=all" not in dockerfile
+
+    entrypoint = (repo_root / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert "set -euo pipefail" not in entrypoint
+    assert "set -e\n" not in entrypoint
+    assert "runpod_now_boot.log" in entrypoint
+    assert "pgrep -x sshd" in entrypoint
+
+
+def test_ssh_abort_check_detects_crash_loops_and_termination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import runpod_now.session as session_mod
+
+    fake_now = [0.0]
+    monkeypatch.setattr(session_mod.time, "monotonic", lambda: fake_now[0])
+
+    current_pod: list[PodInfo | None] = []
+
+    class _StubProvider:
+        def get_pod(self, pod_id: str) -> PodInfo | None:
+            return current_pod[0]
+
+    mgr = SessionManager(
+        AppConfig(),
+        provider=_StubProvider(),  # type: ignore[arg-type]
+        state_store=StateStore(tmp_path / "state.json"),
+        vault=SaveVault(tmp_path / "v"),
+        skip_preflight=True,
+    )
+
+    # 1. Healthy rising uptime -> always None
+    check = mgr._make_ssh_abort_check("p1")
+    for t, up in ((0.0, 1), (10.0, 12), (20.0, 25), (35.0, 40)):
+        fake_now[0] = t
+        current_pod[:] = [PodInfo(pod_id="p1", name="n", status="RUNNING", uptime_seconds=up)]
+        assert check() is None
+
+    # 2. Uptime reset (5 -> 1) -> crash loop detected
+    fake_now[0] = 0.0
+    check = mgr._make_ssh_abort_check("p2")
+    current_pod[:] = [PodInfo(pod_id="p2", name="n", status="RUNNING", uptime_seconds=5)]
+    assert check() is None
+    fake_now[0] = 10.0
+    current_pod[:] = [PodInfo(pod_id="p2", name="n", status="RUNNING", uptime_seconds=1)]
+    msg = check()
+    assert msg is not None and "crash loop" in msg
+
+    # 3. Stuck at uptime <= 5 after >= 30s -> crash loop detected
+    fake_now[0] = 0.0
+    check = mgr._make_ssh_abort_check("p3")
+    current_pod[:] = [PodInfo(pod_id="p3", name="n", status="RUNNING", uptime_seconds=2)]
+    assert check() is None
+    fake_now[0] = 31.0
+    current_pod[:] = [PodInfo(pod_id="p3", name="n", status="RUNNING", uptime_seconds=2)]
+    msg = check()
+    assert msg is not None and "kararlı başlayamadı" in msg
+
+    # 4. Remote pod terminated (EXITED or None) -> detected
+    fake_now[0] = 0.0
+    check = mgr._make_ssh_abort_check("p4")
+    current_pod[:] = [PodInfo(pod_id="p4", name="n", status="EXITED", uptime_seconds=0)]
+    msg = check()
+    assert msg is not None and "EXITED" in msg
+
+    fake_now[0] = 0.0
+    check = mgr._make_ssh_abort_check("p5")
+    current_pod[:] = [None]
+    msg = check()
+    assert msg is not None and "silinmiş" in msg
+
+
+def test_paramiko_transport_wait_ready_aborts_immediately() -> None:
+    from runpod_now.sync.transport import ParamikoTransport
+
+    t = ParamikoTransport(host="127.0.0.1", port=1, connect_timeout_sec=1)
+    with pytest.raises(RuntimeError, match="crash loop detected"):
+        t.wait_ready(timeout_sec=30, abort_check=lambda: "crash loop detected")
