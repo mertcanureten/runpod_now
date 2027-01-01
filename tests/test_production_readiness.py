@@ -1910,3 +1910,51 @@ def test_hydrate_deduplicates_sunshine_named_devices_by_cert(tmp_path: Path) -> 
     assert len(devices) == 1
     assert devices[0]["uuid"] == "UUID-3"
     assert devices[0]["enabled"] == "true"
+
+
+def test_auto_pair_moonlight_unpairs_stale_clients_before_pairing(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "Moonlight"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg = MoonlightConfig(executable_path=str(fake_exe))
+
+    events: list[str] = []
+    clients_state: list[dict[str, str]] = [{"name": "mac-test-client"}]
+    proc = _FakePopenProc([None, None, 0])
+
+    def fake_popen(cmd, **_kwargs):
+        events.append("popen_pair")
+        return proc
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/clients/list":
+            return httpx.Response(200, json={"named_certs": list(clients_state)})
+        if req.url.path == "/serverinfo":
+            return httpx.Response(200, text="<root/>")
+        if req.url.path == "/api/clients/unpair-all" and req.method == "POST":
+            events.append("unpair_all")
+            clients_state.clear()
+            return httpx.Response(200, json={"status": True})
+        if req.url.path == "/api/pin" and req.method == "GET":
+            return httpx.Response(200, json={"pairings": [{"id": "11112222333344445555666677778888"}]})
+        if req.url.path == "/api/pin" and req.method == "POST":
+            events.append("post_pin")
+            clients_state.append({"name": "mac-test-client"})
+            return httpx.Response(200, json={"status": True})
+        return httpx.Response(404)
+
+    ok, msg = auto_pair_moonlight(
+        "127.0.0.1",
+        cfg,
+        sunshine_web_url="https://127.0.0.1:47990",
+        sunshine_user="gamer",
+        sunshine_password="pw",
+        pin="2468",
+        client_name="mac-test-client",
+        popen_fn=fake_popen,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+    )
+    assert ok is True
+    assert "otomatik eşleştirildi" in msg
+    assert events == ["unpair_all", "popen_pair", "post_pin"]
+    assert len(clients_state) == 1

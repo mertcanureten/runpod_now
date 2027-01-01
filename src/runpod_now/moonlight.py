@@ -411,6 +411,18 @@ def auto_pair_moonlight(
             except Exception:
                 pass
 
+        # 2.5 Clean stale server-side pairings when re-pairing is needed (prevents duplicate cert Error 401 in Sunshine v2026)
+        if sunshine_web_url and sunshine_ready and initial_clients:
+            try:
+                client.post(
+                    f"{sunshine_web_url.rstrip('/')}/api/clients/unpair-all",
+                    auth=(sunshine_user, sunshine_password),
+                )
+                initial_clients = set()
+                log_fn("Eski Sunshine eşleştirme kayıtları temizlendi; temiz eşleştirme başlatılıyor...")
+            except httpx.HTTPError:
+                pass
+
         # 3. Launch Moonlight CLI pairing with our chosen 4-digit PIN
         launch_wall = time.time()
         cmd = build_moonlight_command(exe, host, cfg, pair_only=True, pin=chosen_pin)
@@ -464,6 +476,26 @@ def auto_pair_moonlight(
                         if attempt == 0:
                             sleep_fn(0.4)
                     if confirmed:
+                        if popen_fn is subprocess.Popen:
+                            try:
+                                verify_res = subprocess.run(
+                                    [str(exe), "list", host],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=6,
+                                )
+                                verify_out = (verify_res.stdout or "").strip()
+                                if verify_res.returncode == 0 and verify_out:
+                                    return True, f"Moonlight otomatik eşleştirildi ({host})"
+                                verify_err = (verify_res.stderr or verify_res.stdout or "").strip()
+                                exit_detail = (
+                                    verify_err
+                                    or f"Eşleştirme sonrası HTTPS doğrulaması başarısız (exit={verify_res.returncode})"
+                                )
+                                break
+                            except Exception as verify_exc:
+                                exit_detail = f"Eşleştirme sonrası doğrulama hatası: {verify_exc}"
+                                break
                         return True, f"Moonlight otomatik eşleştirildi ({host})"
                 elif rc == 0 and sunshine_web_url:
                     ok_list, after_clients = _list_sunshine_clients(
