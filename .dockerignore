@@ -13,7 +13,7 @@ __pycache__
 *.pyd
 saves
 .runpod_now
-config.yaml
+/config.yaml
 .env
 *.dmg
 *.exe

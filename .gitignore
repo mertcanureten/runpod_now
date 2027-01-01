@@ -10,7 +10,7 @@ build/
 .coverage
 
 # Local user config & secrets
-config.yaml
+/config.yaml
 .env
 *.pem
 *.key

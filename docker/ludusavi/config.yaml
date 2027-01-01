@@ -1,0 +1,15 @@
+---
+runtime:
+  threads: ~
+manifest:
+  url: "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
+  enable: true
+roots:
+  - path: /home/gamer/.local/share/Steam
+    store: steam
+  - path: /workspace/steam
+    store: steam
+backup:
+  path: /workspace/saves_staging/ludusavi
+restore:
+  path: /workspace/saves_staging/ludusavi
