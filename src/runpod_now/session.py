@@ -448,11 +448,37 @@ class SessionManager:
         if parsed is None:
             return
 
+        dedup_py = (
+            "import json,os,pwd\n"
+            "p='/home/gamer/.config/sunshine/sunshine_state.json'\n"
+            "if not os.path.isfile(p): raise SystemExit(0)\n"
+            "d=json.load(open(p))\n"
+            "nd=(d.get('root') or {}).get('named_devices')\n"
+            "if not isinstance(nd,list): raise SystemExit(0)\n"
+            "seen=set(); out=[]\n"
+            "for it in reversed(nd):\n"
+            "    if not isinstance(it,dict): continue\n"
+            "    c=str(it.get('cert','')).strip()\n"
+            "    if c and c in seen: continue\n"
+            "    if c: seen.add(c)\n"
+            "    it.setdefault('enabled','true')\n"
+            "    out.append(it)\n"
+            "out.reverse()\n"
+            "if len(out)!=len(nd):\n"
+            "    d['root']['named_devices']=out\n"
+            "    open(p,'w').write(json.dumps(d,indent=4))\n"
+            "    pw=pwd.getpwnam('gamer')\n"
+            "    os.chown(p,pw.pw_uid,pw.pw_gid); os.chmod(p,0o600)\n"
+            "    print('DEDUP_CHANGED')\n"
+        )
+        dedup_res = transport.run(f"python3 -c {shlex.quote(dedup_py)}", timeout_sec=10)
+        dedup_changed = "DEDUP_CHANGED" in (dedup_res.stdout or "")
+
         http_code, https_code, _pgrep_cnt = parsed
-        if http_code != "000" and https_code == "200" and not hydrated:
+        if http_code != "000" and https_code == "200" and not hydrated and not dedup_changed:
             return
 
-        if hydrated or https_code == "401":
+        if hydrated or dedup_changed or https_code == "401":
             creds_inner = (
                 f"sunshine --creds {shlex.quote(sunshine_user)} {shlex.quote(sunshine_pass)} "
                 "/home/gamer/.config/sunshine/sunshine.conf"

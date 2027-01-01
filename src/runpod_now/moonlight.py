@@ -394,7 +394,24 @@ def auto_pair_moonlight(
                     # Non-connect errors (e.g. read timeout/protocol quirk) still allow Moonlight CLI attempt
                     pass
 
-        # 2. Launch Moonlight CLI pairing with our chosen 4-digit PIN
+        # 2. Fast-path: if host is already paired and authorized on HTTPS 47984, skip re-pairing
+        if popen_fn is subprocess.Popen:
+            try:
+                list_check = subprocess.run(
+                    [str(exe), "list", host],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                )
+                list_out = (list_check.stdout or "").strip()
+                if list_check.returncode == 0 and list_out:
+                    low_out = list_out.lower()
+                    if "steam" in low_out or "desktop" in low_out or len(list_out.splitlines()) >= 1:
+                        return True, f"Moonlight zaten eşleştirilmiş ({host})"
+            except Exception:
+                pass
+
+        # 3. Launch Moonlight CLI pairing with our chosen 4-digit PIN
         launch_wall = time.time()
         cmd = build_moonlight_command(exe, host, cfg, pair_only=True, pin=chosen_pin)
         proc = popen_fn(

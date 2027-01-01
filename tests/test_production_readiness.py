@@ -262,7 +262,7 @@ def test_session_generates_sunshine_creds_and_save_agent_persists_pairing_state(
         sunshine_dir=sun_dst,
     )
     assert hyd.sha256_verified is True
-    assert (sun_dst / "sunshine_state.json").read_text(encoding="utf-8") == '{"root":{"uniqueid":"abc"}}'
+    assert json.loads((sun_dst / "sunshine_state.json").read_text(encoding="utf-8")) == {"root": {"uniqueid": "abc"}}
     assert (sun_dst / "credentials" / "cacert.pem").read_text(encoding="utf-8") == "CERT_PEM"
 
 
@@ -1853,3 +1853,60 @@ def test_session_up_archives_stale_session_when_retry_exhausts_candidates(tmp_pa
     doc = state.load()
     assert len(doc.history) == 1
     assert doc.history[0].pod.pod_id == "pod_fail_1"
+
+
+def test_hydrate_deduplicates_sunshine_named_devices_by_cert(tmp_path: Path) -> None:
+    old_steam = tmp_path / "old" / ".local" / "share" / "Steam"
+    old_sun = tmp_path / "old" / ".config" / "sunshine"
+    old_steam.mkdir(parents=True)
+    old_sun.mkdir(parents=True)
+    dup_cert = "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n"
+    (old_sun / "sunshine_state.json").write_text(
+        json.dumps(
+            {
+                "username": "gamer",
+                "salt": "OLD_SALT",
+                "password": "OLD_PASSWORD",
+                "root": {
+                    "uniqueid": "HOST-UUID-DUP",
+                    "named_devices": [
+                        {"name": "mac", "cert": dup_cert, "uuid": "UUID-1", "enabled": "true"},
+                        {"name": "mac", "cert": dup_cert, "uuid": "UUID-2", "enabled": "true"},
+                        {"name": "mac", "cert": dup_cert, "uuid": "UUID-3", "enabled": "true"},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    arc = tmp_path / "dup.tar.gz"
+    res = create_backup_snapshot(
+        arc,
+        graceful_shutdown=False,
+        sync_steam_config=True,
+        steam_home=old_steam,
+        sunshine_dir=old_sun,
+    )
+
+    new_steam = tmp_path / "new" / ".local" / "share" / "Steam"
+    new_sun = tmp_path / "new" / ".config" / "sunshine"
+    new_steam.mkdir(parents=True)
+    new_sun.mkdir(parents=True)
+    (new_sun / "sunshine_state.json").write_text(
+        json.dumps({"username": "gamer", "salt": "NEW_SALT", "password": "NEW_PASSWORD"}),
+        encoding="utf-8",
+    )
+    hydrate_from_snapshot(
+        arc,
+        expected_sha256=res.sha256,
+        sync_steam_config=True,
+        steam_home=new_steam,
+        sunshine_dir=new_sun,
+    )
+    merged = json.loads((new_sun / "sunshine_state.json").read_text(encoding="utf-8"))
+    assert merged["salt"] == "NEW_SALT"
+    assert merged["password"] == "NEW_PASSWORD"
+    devices = merged["root"]["named_devices"]
+    assert len(devices) == 1
+    assert devices[0]["uuid"] == "UUID-3"
+    assert devices[0]["enabled"] == "true"

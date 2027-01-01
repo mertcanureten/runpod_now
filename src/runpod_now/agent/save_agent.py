@@ -78,6 +78,41 @@ class HydrateResult:
         }
 
 
+def _deduplicate_sunshine_state(data: dict[str, object]) -> dict[str, object]:
+    """Deduplicate `root.named_devices` by certificate PEM (keeping newest, enabled='true').
+
+    Sunshine's `is_client_enabled()` rejects certificates with Error 401 whenever more than
+    one `named_devices` entry shares the same PEM certificate.
+    """
+    root = data.get("root")
+    if not isinstance(root, dict):
+        return data
+    nd = root.get("named_devices")
+    if not isinstance(nd, list):
+        return data
+
+    seen: set[str] = set()
+    dedup_rev: list[object] = []
+    for item in reversed(nd):
+        if not isinstance(item, dict):
+            continue
+        cert = str(item.get("cert", "")).strip()
+        if cert and cert in seen:
+            continue
+        if cert:
+            seen.add(cert)
+        cleaned = dict(item)
+        if not cleaned.get("enabled"):
+            cleaned["enabled"] = "true"
+        dedup_rev.append(cleaned)
+    dedup_rev.reverse()
+    new_root = dict(root)
+    new_root["named_devices"] = dedup_rev
+    updated = dict(data)
+    updated["root"] = new_root
+    return updated
+
+
 def _chown_recursive(path: Path, username: str) -> None:
     """Ensure restored files belong to `gamer` when save_agent runs via root SSH."""
     if pwd is None or not hasattr(os, "geteuid") or os.geteuid() != 0:
@@ -473,6 +508,7 @@ def hydrate_from_snapshot(
                         for ck in cred_keys:
                             if ck in dst_data:
                                 merged[ck] = dst_data[ck]
+                        merged = _deduplicate_sunshine_state(merged)
                         state_dst.write_text(json.dumps(merged, indent=4), encoding="utf-8")
                         try:
                             os.chmod(state_dst, 0o600)
@@ -481,7 +517,11 @@ def hydrate_from_snapshot(
                         sunshine_restored = True
                     # If snapshot has no pairing keys, leave new pod's sunshine_state.json untouched
                 elif not state_dst.is_file() and has_pairing_data:
-                    shutil.copy2(state_src, state_dst)
+                    if src_data is not None:
+                        cleaned_src = _deduplicate_sunshine_state(src_data)
+                        state_dst.write_text(json.dumps(cleaned_src, indent=4), encoding="utf-8")
+                    else:
+                        shutil.copy2(state_src, state_dst)
                     try:
                         os.chmod(state_dst, 0o600)
                     except OSError:
