@@ -29,7 +29,7 @@ from typing import Callable
 from runpod_now.bootstrap import ensure_ssh_keypair
 from runpod_now.config import AppConfig
 from runpod_now.models import CloudType, GpuOffer, PodInfo, SessionRecord, StorageMode, SyncManifest
-from runpod_now.moonlight import launch_moonlight
+from runpod_now.moonlight import auto_pair_moonlight, launch_moonlight
 from runpod_now.providers.base import CloudGpuProvider, PodLaunchSpec
 from runpod_now.providers.runpod import (
     RunPodProvider,
@@ -92,6 +92,7 @@ class SessionManager:
         transport_factory: TransportFactory = default_transport_factory,
         sleep_fn: Callable[[float], None] = time.sleep,
         moonlight_launcher: Callable[..., tuple[bool, str]] = launch_moonlight,
+        moonlight_pairer: Callable[..., tuple[bool, str]] | None = None,
         log_fn: Callable[[str], None] = lambda _msg: None,
         skip_preflight: bool = False,
     ) -> None:
@@ -105,6 +106,12 @@ class SessionManager:
         self.transport_factory = transport_factory
         self.sleep_fn = sleep_fn
         self.moonlight_launcher = moonlight_launcher
+        if moonlight_pairer is not None:
+            self.moonlight_pairer = moonlight_pairer
+        elif moonlight_launcher is launch_moonlight:
+            self.moonlight_pairer = auto_pair_moonlight
+        else:
+            self.moonlight_pairer = None
         self.log = log_fn
         self.skip_preflight = skip_preflight
         self._op_lock = threading.RLock()
@@ -343,6 +350,36 @@ class SessionManager:
             raise RuntimeError(f"Remote save hydration failed (exit={res.exit_code}): {res.stderr or res.stdout}")
         return manifest.snapshot_id
 
+    def _make_ssh_pin_submitter(
+        self,
+        transport: RemoteTransport,
+        sunshine_user: str,
+        sunshine_pass: str,
+    ) -> Callable[[str, str], tuple[bool, str]]:
+        def submit(pin: str, client_name: str) -> tuple[bool, str]:
+            body = json.dumps({"pin": pin, "name": client_name})
+            creds = f"{sunshine_user}:{sunshine_pass}"
+            cmd = (
+                "curl -sk -m 5 -u "
+                f"{shlex.quote(creds)} "
+                "-X POST https://127.0.0.1:47990/api/pin "
+                "-H 'Content-Type: application/json' "
+                f"-d {shlex.quote(body)}"
+            )
+            res = transport.run(cmd, timeout_sec=10)
+            if res.exit_code != 0:
+                return False, (res.stderr or res.stdout or f"exit={res.exit_code}").strip()
+            raw = (res.stdout or "").strip()
+            try:
+                data = json.loads(raw)
+            except Exception:
+                return False, raw or "non-json response"
+            if isinstance(data, dict) and data.get("status") is True:
+                return True, "ok"
+            return False, str(data.get("error") if isinstance(data, dict) else raw)
+
+        return submit
+
     def _backup_from_remote(
         self,
         transport: RemoteTransport,
@@ -505,6 +542,12 @@ class SessionManager:
             chosen_cloud: CloudType = primary_cloud
             session: SessionRecord | None = None
             hydrated_id: str | None = None
+            should_launch = (
+                self.config.moonlight.auto_launch if auto_launch_moonlight is None else auto_launch_moonlight
+            )
+            pair_attempted = False
+            pair_ok = True
+            pair_msg = ""
             tried_labels: list[str] = []
             last_err: Exception | None = None
             boot_attempts = 0
@@ -587,6 +630,37 @@ class SessionManager:
                             pod.tailscale_ip = ts_ip
                             self.log(f"Tailscale doğrudan IP algılandı: {ts_ip}")
                         hydrated_id = self._hydrate_remote(transport)
+                        session.pod = pod
+                        session.last_snapshot_id = hydrated_id
+                        self.state.set_active(session)
+
+                        endpoint = pod.moonlight_endpoint()
+                        if (
+                            should_launch
+                            and endpoint
+                            and self.moonlight_pairer is not None
+                            and sunshine_pass
+                        ):
+                            pair_attempted = True
+                            try:
+                                self.log("Moonlight <-> Sunshine otomatik PIN eşleştirmesi yapılıyor...")
+                                pair_ok, pair_msg = self.moonlight_pairer(
+                                    endpoint,
+                                    self.config.moonlight,
+                                    sunshine_web_url=pod.sunshine_web_url(),
+                                    sunshine_user=sunshine_user,
+                                    sunshine_password=sunshine_pass,
+                                    ssh_pin_submitter=self._make_ssh_pin_submitter(
+                                        transport, sunshine_user, sunshine_pass
+                                    ),
+                                    log_fn=self.log,
+                                )
+                            except Exception as pair_exc:
+                                pair_ok = False
+                                pair_msg = f"Otomatik PIN eşleştirme hatası: {pair_exc}"
+                            session.metadata["moonlight_paired"] = bool(pair_ok)
+                            self.state.set_active(session)
+                            self.log(pair_msg)
                     finally:
                         transport.close()
                 except Exception as exc:
@@ -614,13 +688,14 @@ class SessionManager:
             moonlight_host = pod.moonlight_endpoint()
             moonlight_web_ui = pod.sunshine_web_url()
 
-            should_launch = (
-                self.config.moonlight.auto_launch if auto_launch_moonlight is None else auto_launch_moonlight
-            )
             launched = False
             msg = "Otomatik başlatma kapalı."
             if should_launch and moonlight_host:
-                launched, msg = self.moonlight_launcher(moonlight_host, self.config.moonlight)
+                if pair_attempted and not pair_ok:
+                    launched = False
+                    msg = pair_msg
+                else:
+                    launched, msg = self.moonlight_launcher(moonlight_host, self.config.moonlight)
 
             return UpResult(
                 session=session,

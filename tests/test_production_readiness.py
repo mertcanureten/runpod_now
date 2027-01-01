@@ -17,8 +17,8 @@ from runpod_now.config import AppConfig, MoonlightConfig, save_config
 from runpod_now.desktop import find_chromeless_browser
 from runpod_now.icons import write_icns, write_ico
 from runpod_now.library import GameLibraryStore
-from runpod_now.models import CloudType, GpuOffer, PodInfo, SessionRecord
-from runpod_now.moonlight import build_moonlight_command, find_moonlight_executable
+from runpod_now.models import CloudType, GpuOffer, PodInfo, PortMapping, SessionRecord
+from runpod_now.moonlight import auto_pair_moonlight, build_moonlight_command, find_moonlight_executable
 from runpod_now.providers.base import PodLaunchSpec
 from runpod_now.providers.runpod import RunPodApiError, RunPodProvider, select_best_gpu_from_offers
 from runpod_now.session import SessionManager
@@ -717,5 +717,354 @@ def test_account_refresh_endpoint_and_overview_balance(tmp_path: Path) -> None:
         ov = controller.get_overview(reconcile_remote=False)
         assert ov["account"]["balance_usd"] == 9.98
         assert ov["account"]["current_spend_per_hr"] == 0.17
+    finally:
+        controller.stop()
+
+
+class _FakePopenProc:
+    def __init__(self, poll_sequence: list[int | None], stdout: str = "", stderr: str = "") -> None:
+        self._seq = list(poll_sequence)
+        self._stdout = stdout
+        self._stderr = stderr
+        self.terminated = False
+        self.killed = False
+        self._idx = 0
+
+    def poll(self) -> int | None:
+        if self.terminated or self.killed:
+            return -15
+        if self._idx < len(self._seq):
+            val = self._seq[self._idx]
+            self._idx += 1
+            return val
+        return self._seq[-1] if self._seq else None
+
+    def communicate(self, timeout: float | None = None):
+        return self._stdout, self._stderr
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        return -15
+
+
+def test_auto_pair_moonlight_retries_pin_and_verifies_auth_and_payload(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "Moonlight"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg = MoonlightConfig(executable_path=str(fake_exe))
+
+    pin_attempts: list[dict] = []
+    auth_headers: list[str] = []
+    captured_cmd: list[str] = []
+    proc = _FakePopenProc([None, None, None, None, 0])
+
+    def fake_popen(cmd, **_kwargs):
+        captured_cmd.extend(cmd)
+        return proc
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/clients/list":
+            return httpx.Response(200, json={"named_certs": []})
+        if req.url.path == "/api/pin":
+            auth_headers.append(req.headers.get("Authorization", ""))
+            body = json.loads(req.content.decode("utf-8"))
+            pin_attempts.append(body)
+            # First attempt returns status=false (pairing request not ready yet)
+            if len(pin_attempts) == 1:
+                return httpx.Response(200, json={"status": False, "error": "no pending pair"})
+            return httpx.Response(200, json={"status": True})
+        return httpx.Response(404)
+
+    logs: list[str] = []
+    ok, msg = auto_pair_moonlight(
+        "203.0.113.9:51897",
+        cfg,
+        sunshine_web_url="https://203.0.113.9:51898",
+        sunshine_user="gamer",
+        sunshine_password="pw_secret_123",
+        client_name="mac-test-client",
+        popen_fn=fake_popen,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+        log_fn=logs.append,
+    )
+    assert ok is True
+    assert "otomatik eşleştirildi" in msg
+    assert captured_cmd[:3] == [str(fake_exe), "pair", "203.0.113.9:51897"]
+    assert captured_cmd[3] == "--pin"
+    cli_pin = captured_cmd[4]
+    assert len(cli_pin) == 4 and cli_pin.isdigit()
+    assert len(pin_attempts) == 2
+    assert pin_attempts[1] == {"pin": cli_pin, "name": "mac-test-client"}
+    assert all(h.startswith("Basic ") for h in auth_headers)
+    assert any("PIN otomatik onaylandı" in line for line in logs)
+
+
+def test_auto_pair_moonlight_already_paired_succeeds_immediately(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "Moonlight"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg = MoonlightConfig(executable_path=str(fake_exe))
+
+    pin_called = False
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal pin_called
+        if req.url.path == "/api/pin":
+            pin_called = True
+        return httpx.Response(200, json={"named_certs": []})
+
+    proc = _FakePopenProc([0], stdout="Host is already paired")
+    ok, msg = auto_pair_moonlight(
+        "203.0.113.9",
+        cfg,
+        sunshine_web_url="https://203.0.113.9:47990",
+        sunshine_user="gamer",
+        sunshine_password="pw",
+        popen_fn=lambda *_a, **_kw: proc,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+    )
+    assert ok is True
+    assert "otomatik eşleştirildi" in msg
+    assert pin_called is False
+
+
+def test_auto_pair_moonlight_timeout_terminates_process(tmp_path: Path, monkeypatch) -> None:
+    fake_exe = tmp_path / "Moonlight"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg = MoonlightConfig(executable_path=str(fake_exe))
+
+    clock = {"t": 0.0}
+
+    def fake_monotonic() -> float:
+        clock["t"] += 1.0
+        return clock["t"]
+
+    monkeypatch.setattr("runpod_now.moonlight.time.monotonic", fake_monotonic)
+
+    proc = _FakePopenProc([None])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/clients/list":
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={"status": False})
+
+    ok, msg = auto_pair_moonlight(
+        "203.0.113.9",
+        cfg,
+        sunshine_web_url="https://203.0.113.9:47990",
+        sunshine_user="gamer",
+        sunshine_password="pw",
+        readiness_timeout_sec=2.0,
+        pair_timeout_sec=3.0,
+        popen_fn=lambda *_a, **_kw: proc,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+    )
+    assert ok is False
+    assert "zaman aşımı" in msg
+    assert proc.terminated is True
+
+
+def test_auto_pair_moonlight_falls_back_to_ssh_submitter(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "Moonlight"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg = MoonlightConfig(executable_path=str(fake_exe))
+
+    ssh_calls: list[tuple[str, str]] = []
+    proc = _FakePopenProc([None, None, 0])
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    def fake_ssh_submit(pin: str, name: str) -> tuple[bool, str]:
+        ssh_calls.append((pin, name))
+        return True, "ok"
+
+    ok, _msg = auto_pair_moonlight(
+        "203.0.113.9:51897",
+        cfg,
+        sunshine_web_url="https://203.0.113.9:51898",
+        sunshine_user="gamer",
+        sunshine_password="pw",
+        pin="4321",
+        client_name="ssh-fallback-client",
+        readiness_timeout_sec=0.0,
+        popen_fn=lambda *_a, **_kw: proc,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        ssh_pin_submitter=fake_ssh_submit,
+        sleep_fn=lambda _: None,
+    )
+    assert ok is True
+    assert ssh_calls == [("4321", "ssh-fallback-client")]
+
+
+def test_session_manager_auto_pairs_before_stream_and_keeps_pod_on_pair_failure(tmp_path: Path) -> None:
+    class _SinglePodProvider:
+        def __init__(self) -> None:
+            self.terminated: list[str] = []
+            self.pod = PodInfo(
+                pod_id="pod_pair_1",
+                name="runpod-now-pair",
+                status="RUNNING",
+                gpu_name="RTX 4090",
+                hourly_price_usd=0.34,
+                public_ip="203.0.113.50",
+                ssh_port=30022,
+                ports=[
+                    PortMapping(private_port=22, public_port=30022, ip="203.0.113.50"),
+                    PortMapping(private_port=47989, public_port=31989, ip="203.0.113.50"),
+                    PortMapping(private_port=47990, public_port=31990, ip="203.0.113.50"),
+                ],
+            )
+
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
+            return [
+                GpuOffer(
+                    gpu_id="RTX 4090",
+                    display_name="RTX 4090",
+                    vram_gb=24,
+                    community_price_usd=0.34,
+                    available=True,
+                )
+            ]
+
+        def create_pod(self, spec: PodLaunchSpec):
+            return self.pod
+
+        def get_pod(self, pod_id: str):
+            return self.pod if pod_id not in self.terminated else None
+
+        def list_pods(self):
+            return [] if self.pod.pod_id in self.terminated else [self.pod]
+
+        def terminate_pod(self, pod_id: str):
+            self.terminated.append(pod_id)
+            return True
+
+    class _NoopTransport:
+        def wait_ready(self, timeout_sec: int = 300) -> None:
+            return None
+
+        def run(self, command: str, timeout_sec: int = 180):
+            from runpod_now.sync.transport import CommandResult
+
+            return CommandResult(0, "", "")
+
+        def upload_file(self, local_path: Path, remote_path: str) -> None:
+            return None
+
+        def download_file(self, remote_path: str, local_path: Path) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    # Case A: pairing succeeds -> launcher runs and metadata.moonlight_paired is True
+    order: list[str] = []
+    prov_ok = _SinglePodProvider()
+    state_ok = StateStore(tmp_path / "state_ok.json")
+    mgr_ok = SessionManager(
+        AppConfig(),
+        provider=prov_ok,
+        state_store=state_ok,
+        vault=SaveVault(tmp_path / "v_ok"),
+        transport_factory=lambda _p, _c: _NoopTransport(),
+        sleep_fn=lambda _: None,
+        moonlight_pairer=lambda host, _cfg, **_kw: (order.append("pair"), (True, f"paired {host}"))[1],
+        moonlight_launcher=lambda host, _cfg, **_kw: (order.append("launch"), (True, f"launched {host}"))[1],
+        skip_preflight=True,
+    )
+    res_ok = mgr_ok.up(auto_launch_moonlight=True)
+    assert order == ["pair", "launch"]
+    assert res_ok.moonlight_launched is True
+    assert state_ok.get_active() is not None
+    assert state_ok.get_active().metadata["moonlight_paired"] is True
+    assert prov_ok.terminated == []
+
+    # Case B: pairing fails -> launcher is skipped, pod stays alive (NOT terminated)
+    launched_fail: list[str] = []
+    prov_fail = _SinglePodProvider()
+    state_fail = StateStore(tmp_path / "state_fail.json")
+    mgr_fail = SessionManager(
+        AppConfig(),
+        provider=prov_fail,
+        state_store=state_fail,
+        vault=SaveVault(tmp_path / "v_fail"),
+        transport_factory=lambda _p, _c: _NoopTransport(),
+        sleep_fn=lambda _: None,
+        moonlight_pairer=lambda *_a, **_kw: (False, "pair timed out"),
+        moonlight_launcher=lambda host, _cfg, **_kw: (launched_fail.append(host), (True, "ok"))[1],
+        skip_preflight=True,
+    )
+    res_fail = mgr_fail.up(auto_launch_moonlight=True)
+    assert res_fail.moonlight_launched is False
+    assert "pair timed out" in res_fail.moonlight_message
+    assert launched_fail == []
+    assert prov_fail.terminated == []
+    assert state_fail.get_active() is not None
+    assert state_fail.get_active().metadata["moonlight_paired"] is False
+
+
+def test_dashboard_trigger_moonlight_auto_pairs_once_and_caches(tmp_path: Path) -> None:
+    cfg = AppConfig()
+    cfg.saves.local_vault_dir = str(tmp_path / "vault")
+    cfg_path = tmp_path / "config.yaml"
+    save_config(cfg, cfg_path)
+
+    state = StateStore(tmp_path / "state.json")
+    pod = PodInfo(
+        pod_id="pod_ui_pair",
+        name="runpod-now-ui-pair",
+        status="RUNNING",
+        gpu_name="RTX 4090",
+        hourly_price_usd=0.34,
+        public_ip="203.0.113.88",
+        ssh_port=30022,
+        ports=[
+            PortMapping(private_port=22, public_port=30022, ip="203.0.113.88"),
+            PortMapping(private_port=47989, public_port=31989, ip="203.0.113.88"),
+            PortMapping(private_port=47990, public_port=31990, ip="203.0.113.88"),
+        ],
+    )
+    state.set_active(
+        SessionRecord(
+            session_id="sess_ui_pair",
+            pod=pod,
+            active=True,
+            metadata={"sunshine_user": "gamer", "sunshine_password": "pw_ui_pair"},
+        )
+    )
+
+    events: list[str] = []
+
+    controller = DashboardController(
+        config_path=cfg_path,
+        state_store=state,
+        library_store=GameLibraryStore(tmp_path / "library.json"),
+        moonlight_pairer=lambda host, _cfg, **_kw: (events.append(f"pair:{host}"), (True, "paired"))[1],
+        moonlight_launcher=lambda host, _cfg, **_kw: (events.append(f"launch:{host}"), (True, "launched"))[1],
+        enable_auto_checkpoint_loop=False,
+        enable_auto_bootstrap=False,
+    )
+    try:
+        # First connect auto-pairs then streams
+        ok1, _ = controller.trigger_moonlight(pair_only=False)
+        assert ok1 is True
+        assert events == ["pair:203.0.113.88:31989", "launch:203.0.113.88:31989"]
+        assert state.get_active().metadata["moonlight_paired"] is True
+
+        # Second connect skips re-pairing because state cached moonlight_paired=True
+        ok2, _ = controller.trigger_moonlight(pair_only=False)
+        assert ok2 is True
+        assert events == [
+            "pair:203.0.113.88:31989",
+            "launch:203.0.113.88:31989",
+            "launch:203.0.113.88:31989",
+        ]
     finally:
         controller.stop()

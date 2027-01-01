@@ -33,7 +33,7 @@ from runpod_now.config import (
     save_config,
 )
 from runpod_now.library import GameLibraryStore
-from runpod_now.moonlight import find_moonlight_executable, launch_moonlight
+from runpod_now.moonlight import auto_pair_moonlight, find_moonlight_executable, launch_moonlight
 from runpod_now.providers.base import CloudGpuProvider
 from runpod_now.providers.runpod import RunPodProvider
 from runpod_now.session import SessionManager
@@ -103,6 +103,8 @@ class DashboardController:
         library_store: GameLibraryStore | None = None,
         provider_factory: Callable[[AppConfig], CloudGpuProvider] | None = None,
         session_manager_factory: Callable[[AppConfig, Callable[[str], None]], SessionManager] | None = None,
+        moonlight_launcher: Callable[..., tuple[bool, str]] = launch_moonlight,
+        moonlight_pairer: Callable[..., tuple[bool, str]] = auto_pair_moonlight,
         enable_auto_checkpoint_loop: bool = True,
         enable_auto_bootstrap: bool = True,
     ) -> None:
@@ -111,6 +113,8 @@ class DashboardController:
         self.library_store = library_store or GameLibraryStore()
         self.provider_factory = provider_factory
         self.session_manager_factory = session_manager_factory
+        self.moonlight_launcher = moonlight_launcher
+        self.moonlight_pairer = moonlight_pairer
 
         self._lock = threading.RLock()
         self._logs: deque[str] = deque(maxlen=200)
@@ -479,6 +483,7 @@ class DashboardController:
                 "sunshine_web_url": active.pod.sunshine_web_url(),
                 "sunshine_user": str(active.metadata.get("sunshine_user") or "gamer"),
                 "sunshine_password": str(active.metadata.get("sunshine_password") or ""),
+                "moonlight_paired": bool(active.metadata.get("moonlight_paired", False)),
                 "started_at": active.started_at.isoformat(),
                 "duration_minutes": round(active.current_duration_minutes(now), 2),
                 "estimated_cost_usd": active.current_estimated_cost(now),
@@ -775,11 +780,57 @@ class DashboardController:
                 "fps": int(fps or saved_overrides.get("fps") or cfg.moonlight.fps),
             }
         )
-        ok, msg = launch_moonlight(
+        sun_user = str(active.metadata.get("sunshine_user") or "gamer")
+        sun_pass = str(active.metadata.get("sunshine_password") or "")
+        sun_web = active.pod.sunshine_web_url()
+        already_paired = bool(active.metadata.get("moonlight_paired", False))
+
+        if pair_only:
+            if sun_pass and sun_web and not pin:
+                self.append_log("Moonlight <-> Sunshine otomatik PIN eşleştirmesi başlatılıyor...")
+                ok, msg = self.moonlight_pairer(
+                    endpoint,
+                    ml_cfg,
+                    sunshine_web_url=sun_web,
+                    sunshine_user=sun_user,
+                    sunshine_password=sun_pass,
+                    log_fn=self.append_log,
+                )
+                active.metadata["moonlight_paired"] = bool(ok)
+                self.state_store.set_active(active)
+                self.append_log(msg)
+                return ok, msg
+            ok, msg = self.moonlight_launcher(
+                endpoint,
+                ml_cfg,
+                app_name=app_name or saved_app,
+                pair_only=True,
+                pin=pin,
+            )
+            self.append_log(msg)
+            return ok, msg
+
+        if not already_paired and sun_pass and sun_web:
+            self.append_log("Moonlight <-> Sunshine otomatik PIN eşleştirmesi yapılıyor...")
+            pair_ok, pair_msg = self.moonlight_pairer(
+                endpoint,
+                ml_cfg,
+                sunshine_web_url=sun_web,
+                sunshine_user=sun_user,
+                sunshine_password=sun_pass,
+                log_fn=self.append_log,
+            )
+            active.metadata["moonlight_paired"] = bool(pair_ok)
+            self.state_store.set_active(active)
+            self.append_log(pair_msg)
+            if not pair_ok:
+                return False, pair_msg
+
+        ok, msg = self.moonlight_launcher(
             endpoint,
             ml_cfg,
             app_name=app_name or saved_app,
-            pair_only=pair_only,
+            pair_only=False,
             pin=pin,
         )
         self.append_log(msg)

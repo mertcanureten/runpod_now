@@ -21,7 +21,7 @@ from runpod_now.config import (
     save_config,
 )
 from runpod_now.desktop import install_desktop_launcher, launch_desktop_app
-from runpod_now.moonlight import find_moonlight_executable, launch_moonlight
+from runpod_now.moonlight import auto_pair_moonlight, find_moonlight_executable, launch_moonlight
 from runpod_now.packaging import build_standalone_installer
 from runpod_now.providers.runpod import RunPodProvider
 from runpod_now.session import SessionManager
@@ -387,12 +387,52 @@ def moonlight(
 ) -> None:
     """Aktif oturum için Moonlight istemcisini aç."""
     cfg = _load(config)
-    active = StateStore().get_active()
+    store = StateStore()
+    active = store.get_active()
     endpoint = active.pod.moonlight_endpoint() if active else None
     if active is None or not endpoint:
         console.print("[red]Aktif oturum veya Moonlight bağlantı adresi bulunamadı.[/red]")
         raise typer.Exit(code=1)
-    ok, msg = launch_moonlight(endpoint, cfg.moonlight, app_name=app_name, pair_only=pair)
+
+    sun_user = str(active.metadata.get("sunshine_user") or "gamer")
+    sun_pass = str(active.metadata.get("sunshine_password") or "")
+    sun_web = active.pod.sunshine_web_url()
+    already_paired = bool(active.metadata.get("moonlight_paired", False))
+
+    if pair:
+        if sun_pass and sun_web:
+            ok, msg = auto_pair_moonlight(
+                endpoint,
+                cfg.moonlight,
+                sunshine_web_url=sun_web,
+                sunshine_user=sun_user,
+                sunshine_password=sun_pass,
+                log_fn=lambda m: console.print(f"[dim]• {m}[/dim]"),
+            )
+            active.metadata["moonlight_paired"] = bool(ok)
+            store.set_active(active)
+        else:
+            ok, msg = launch_moonlight(endpoint, cfg.moonlight, app_name=app_name, pair_only=True)
+        color = "green" if ok else "yellow"
+        console.print(f"[{color}]{msg}[/{color}]")
+        return
+
+    if not already_paired and sun_pass and sun_web:
+        pair_ok, pair_msg = auto_pair_moonlight(
+            endpoint,
+            cfg.moonlight,
+            sunshine_web_url=sun_web,
+            sunshine_user=sun_user,
+            sunshine_password=sun_pass,
+            log_fn=lambda m: console.print(f"[dim]• {m}[/dim]"),
+        )
+        active.metadata["moonlight_paired"] = bool(pair_ok)
+        store.set_active(active)
+        if not pair_ok:
+            console.print(f"[yellow]{pair_msg}[/yellow]")
+            return
+
+    ok, msg = launch_moonlight(endpoint, cfg.moonlight, app_name=app_name, pair_only=False)
     color = "green" if ok else "yellow"
     console.print(f"[{color}]{msg}[/{color}]")
 

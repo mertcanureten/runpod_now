@@ -1456,6 +1456,11 @@
 
   async function openMoonlightClient(pairOnly) {
     const preset = currentStreamPreset();
+    const pairBtn = document.getElementById("btnPairMoonlight");
+    const connBtn = document.getElementById("btnConnectMoonlight");
+    if (pairBtn) pairBtn.disabled = true;
+    if (connBtn) connBtn.disabled = true;
+    showToast(pairOnly ? "Moonlight otomatik eşleştiriliyor..." : "Moonlight bağlantısı hazırlanıyor...");
     try {
       const res = await api("/api/session/moonlight", "POST", {
         pair_only: Boolean(pairOnly),
@@ -1464,8 +1469,13 @@
         fps: preset.fps
       });
       showToast(res.message);
+      refreshOverview(false);
     } catch (err) {
       showToast(err.message);
+      refreshOverview(false);
+    } finally {
+      if (pairBtn) pairBtn.disabled = false;
+      if (connBtn) connBtn.disabled = false;
     }
   }
 

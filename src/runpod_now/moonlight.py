@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import os
 import platform
+import secrets
 import shutil
 import subprocess
+import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
+
+import httpx
 
 from runpod_now.config import MoonlightConfig, app_vendor_dir, bundled_resource_dir
 
@@ -124,6 +128,224 @@ def build_moonlight_command(
     ]
 
 
+def _resolve_moonlight_exe(cfg: MoonlightConfig) -> tuple[Path | None, str | None]:
+    exe = find_moonlight_executable(cfg.executable_path)
+    if exe is None:
+        try:
+            from runpod_now.bootstrap import ensure_moonlight_installed
+
+            exe = ensure_moonlight_installed()
+        except Exception as exc:
+            return None, str(exc)
+    return exe, None
+
+
+def _submit_sunshine_pin_https(
+    client: httpx.Client,
+    sunshine_web_url: str,
+    user: str,
+    password: str,
+    pin: str,
+    client_name: str,
+) -> tuple[str, str]:
+    """Submit a 4-digit pairing PIN to Sunshine's Web API (`POST /api/pin`).
+
+    Returns `(status, detail)` where `status` is one of:
+    `"ok"`, `"auth_error"`, `"retry"`, `"network_error"`.
+    """
+    url = f"{sunshine_web_url.rstrip('/')}/api/pin"
+    try:
+        resp = client.post(
+            url,
+            auth=(user, password),
+            json={"pin": pin, "name": client_name},
+        )
+    except httpx.HTTPError as exc:
+        return "network_error", str(exc)
+
+    if resp.status_code in (401, 403):
+        return "auth_error", f"HTTP {resp.status_code}"
+
+    if resp.status_code == 200:
+        try:
+            data = resp.json()
+        except Exception:
+            return "retry", "non-json response"
+        if isinstance(data, dict) and data.get("status") is True:
+            return "ok", "PIN accepted"
+        err = data.get("error") if isinstance(data, dict) else None
+        return "retry", str(err or "waiting for pairing request")
+
+    return "retry", f"HTTP {resp.status_code}"
+
+
+def _terminate_proc(proc: Any) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def auto_pair_moonlight(
+    host: str,
+    cfg: MoonlightConfig,
+    *,
+    sunshine_web_url: str | None,
+    sunshine_user: str = "gamer",
+    sunshine_password: str = "",
+    pin: str | None = None,
+    client_name: str | None = None,
+    readiness_timeout_sec: float = 15.0,
+    pair_timeout_sec: float = 25.0,
+    ssh_pin_submitter: Callable[[str, str], tuple[bool, str]] | None = None,
+    log_fn: Callable[[str], None] = lambda _msg: None,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    http_client_factory: Callable[[], httpx.Client] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str]:
+    """Automatically pair Moonlight Qt with Sunshine using a 4-digit PIN via Web API/SSH."""
+    exe, resolve_err = _resolve_moonlight_exe(cfg)
+    if exe is None:
+        return (
+            False,
+            f"Moonlight otomatik kurulamadı ({resolve_err}). Hedef adres: {host}",
+        )
+
+    if not sunshine_password or (not sunshine_web_url and ssh_pin_submitter is None):
+        return (
+            False,
+            "Sunshine Web API bilgileri eksik; otomatik eşleştirme yapılamadı.",
+        )
+
+    clean_pin = (pin or "").strip()
+    chosen_pin = (
+        clean_pin
+        if (len(clean_pin) == 4 and clean_pin.isdigit())
+        else f"{secrets.randbelow(10000):04d}"
+    )
+    target_client_name = (client_name or f"runpod-now-{platform.node() or 'client'}")[:48]
+
+    client = (
+        http_client_factory()
+        if http_client_factory is not None
+        else httpx.Client(verify=False, timeout=5.0)
+    )
+    proc: Any = None
+    try:
+        # 1. Wait briefly for Sunshine HTTPS Web API to come online
+        if sunshine_web_url:
+            ready_deadline = time.monotonic() + max(0.0, readiness_timeout_sec)
+            clients_url = f"{sunshine_web_url.rstrip('/')}/api/clients/list"
+            while time.monotonic() < ready_deadline:
+                try:
+                    client.get(clients_url, auth=(sunshine_user, sunshine_password))
+                    break
+                except httpx.HTTPError:
+                    sleep_fn(0.6)
+
+        # 2. Launch Moonlight CLI pairing with our chosen 4-digit PIN
+        cmd = build_moonlight_command(exe, host, cfg, pair_only=True, pin=chosen_pin)
+        proc = popen_fn(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        # 3. Poll until Moonlight finishes and submit the PIN to Sunshine once handshake starts
+        pair_deadline = time.monotonic() + max(1.0, pair_timeout_sec)
+        pin_accepted = False
+        http_auth_failed = False
+        first_submit = True
+        exit_detail = ""
+
+        while time.monotonic() < pair_deadline:
+            rc = proc.poll()
+            if rc is not None:
+                try:
+                    out, err = proc.communicate(timeout=2)
+                except Exception:
+                    out, err = "", ""
+                combined = f"{out or ''}\n{err or ''}".strip()
+                low = combined.lower()
+                if rc == 0 or "already paired" in low or "zaten eşleştirildi" in low:
+                    return True, f"Moonlight otomatik eşleştirildi ({host})"
+                exit_detail = combined or f"exit={rc}"
+                break
+
+            if not pin_accepted:
+                if first_submit:
+                    first_submit = False
+                    sleep_fn(0.6)
+                    if proc.poll() is not None:
+                        continue
+
+                tried_https = False
+                https_net_err = False
+                if sunshine_web_url and not http_auth_failed:
+                    tried_https = True
+                    status, detail = _submit_sunshine_pin_https(
+                        client,
+                        sunshine_web_url,
+                        sunshine_user,
+                        sunshine_password,
+                        chosen_pin,
+                        target_client_name,
+                    )
+                    if status == "ok":
+                        pin_accepted = True
+                        log_fn("Sunshine PIN otomatik onaylandı; Moonlight eşleştirme tamamlanıyor...")
+                    elif status == "auth_error":
+                        http_auth_failed = True
+                        log_fn(f"Sunshine Web API kimlik doğrulama uyarısı ({detail}).")
+                    elif status == "network_error":
+                        https_net_err = True
+
+                if not pin_accepted and ssh_pin_submitter is not None and (not tried_https or https_net_err or http_auth_failed):
+                    try:
+                        ssh_ok, _ssh_msg = ssh_pin_submitter(chosen_pin, target_client_name)
+                    except Exception:
+                        ssh_ok = False
+                    if ssh_ok:
+                        pin_accepted = True
+                        log_fn("Sunshine PIN SSH üzerinden onaylandı; Moonlight eşleştirme tamamlanıyor...")
+
+            sleep_fn(0.5)
+
+        if proc.poll() is None:
+            _terminate_proc(proc)
+
+        if pin_accepted and ":" in host:
+            return (
+                False,
+                "Sunshine PIN onaylandı ancak RunPod NAT port yönlendirmesi nedeniyle Moonlight HTTPS "
+                "el sıkışmasını tamamlayamadı. Ayarlar'dan ücretsiz bir Tailscale Auth Key girerek "
+                "1:1 doğrudan port eşleştirme kullanabilirsiniz.",
+            )
+        if pin_accepted:
+            return False, f"Sunshine PIN onaylandı ancak Moonlight eşleştirmeyi tamamlayamadı ({host})."
+        if exit_detail:
+            return False, f"Otomatik PIN eşleştirme başarısız ({host}): {exit_detail}"
+        return False, f"Otomatik PIN eşleştirme zaman aşımına uğradı ({host})."
+    finally:
+        if proc is not None and proc.poll() is None:
+            _terminate_proc(proc)
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def launch_moonlight(
     host: str,
     cfg: MoonlightConfig,
@@ -133,17 +355,12 @@ def launch_moonlight(
     pin: str | None = None,
 ) -> tuple[bool, str]:
     """Launch Moonlight client asynchronously. Auto-installs embedded Moonlight if absent."""
-    exe = find_moonlight_executable(cfg.executable_path)
+    exe, resolve_err = _resolve_moonlight_exe(cfg)
     if exe is None:
-        try:
-            from runpod_now.bootstrap import ensure_moonlight_installed
-
-            exe = ensure_moonlight_installed()
-        except Exception as exc:
-            return (
-                False,
-                f"Moonlight otomatik kurulamadı ({exc}). Hedef adres: {host}",
-            )
+        return (
+            False,
+            f"Moonlight otomatik kurulamadı ({resolve_err}). Hedef adres: {host}",
+        )
     cmd = build_moonlight_command(exe, host, cfg, app_name=app_name, pair_only=pair_only, pin=pin)
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return True, f"Moonlight başlatıldı ({host})"
