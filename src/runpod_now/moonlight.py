@@ -196,6 +196,47 @@ def _extract_recent_moonlight_log_error(since_epoch: float) -> str | None:
     return None
 
 
+def _fetch_pending_pairing_id(
+    client: httpx.Client,
+    sunshine_web_url: str,
+    user: str,
+    password: str,
+) -> tuple[str, str | None]:
+    """Fetch latest pending `pairing_id` from Sunshine v2026 `GET /api/pin`.
+
+    Returns `(status, pairing_id)` where `status` is one of:
+    `"ok"`, `"waiting"`, `"legacy"`, `"auth_error"`, `"network_error"`.
+    """
+    url = f"{sunshine_web_url.rstrip('/')}/api/pin"
+    try:
+        resp = client.get(url, auth=(user, password))
+    except httpx.HTTPError:
+        return "network_error", None
+
+    if resp.status_code in (401, 403):
+        return "auth_error", None
+    if resp.status_code in (404, 405):
+        return "legacy", None
+    if resp.status_code != 200:
+        return "waiting", None
+
+    try:
+        data = resp.json()
+    except Exception:
+        return "legacy", None
+
+    if isinstance(data, dict) and isinstance(data.get("pairings"), list):
+        pairings = data["pairings"]
+        if not pairings:
+            return "waiting", None
+        latest = pairings[-1]
+        if isinstance(latest, dict) and latest.get("id"):
+            return "ok", str(latest["id"])
+        return "waiting", None
+
+    return "legacy", None
+
+
 def _submit_sunshine_pin_https(
     client: httpx.Client,
     sunshine_web_url: str,
@@ -206,15 +247,28 @@ def _submit_sunshine_pin_https(
 ) -> tuple[str, str]:
     """Submit a 4-digit pairing PIN to Sunshine's Web API (`POST /api/pin`).
 
+    Supports Sunshine v2026 (`GET /api/pin` -> `pairing_id`) and legacy hosts.
     Returns `(status, detail)` where `status` is one of:
     `"ok"`, `"auth_error"`, `"retry"`, `"network_error"`.
     """
+    pid_status, pairing_id = _fetch_pending_pairing_id(client, sunshine_web_url, user, password)
+    if pid_status == "waiting":
+        return "retry", "no pending pairing yet"
+    if pid_status == "auth_error":
+        return "auth_error", "HTTP 401/403 on GET /api/pin"
+    if pid_status == "network_error":
+        return "network_error", "network error on GET /api/pin"
+
+    payload: dict[str, str] = {"pin": pin, "name": client_name}
+    if pid_status == "ok" and pairing_id:
+        payload["pairing_id"] = pairing_id
+
     url = f"{sunshine_web_url.rstrip('/')}/api/pin"
     try:
         resp = client.post(
             url,
             auth=(user, password),
-            json={"pin": pin, "name": client_name},
+            json=payload,
         )
     except httpx.HTTPError as exc:
         return "network_error", str(exc)
@@ -232,7 +286,8 @@ def _submit_sunshine_pin_https(
         err = data.get("error") if isinstance(data, dict) else None
         return "retry", str(err or "waiting for pairing request")
 
-    return "retry", f"HTTP {resp.status_code}"
+    detail = (resp.text or "").strip()[:160]
+    return "retry", f"HTTP {resp.status_code}: {detail}" if detail else f"HTTP {resp.status_code}"
 
 
 def _terminate_proc(proc: Any) -> None:
@@ -355,6 +410,7 @@ def auto_pair_moonlight(
         http_auth_failed = False
         first_submit = True
         exit_detail = ""
+        last_pin_detail = ""
 
         while time.monotonic() < pair_deadline:
             rc = proc.poll()
@@ -421,18 +477,24 @@ def auto_pair_moonlight(
                         log_fn("Sunshine PIN otomatik onaylandı; Moonlight eşleştirme tamamlanıyor...")
                     elif status == "auth_error":
                         http_auth_failed = True
+                        last_pin_detail = detail
                         log_fn(f"Sunshine Web API kimlik doğrulama uyarısı ({detail}).")
                     elif status == "network_error":
                         https_net_err = True
+                        last_pin_detail = detail
+                    else:
+                        last_pin_detail = detail
 
                 if not pin_accepted and ssh_pin_submitter is not None and (not tried_https or https_net_err or http_auth_failed):
                     try:
-                        ssh_ok, _ssh_msg = ssh_pin_submitter(chosen_pin, target_client_name)
-                    except Exception:
-                        ssh_ok = False
+                        ssh_ok, ssh_msg = ssh_pin_submitter(chosen_pin, target_client_name)
+                    except Exception as ssh_exc:
+                        ssh_ok, ssh_msg = False, str(ssh_exc)
                     if ssh_ok:
                         pin_accepted = True
                         log_fn("Sunshine PIN SSH üzerinden onaylandı; Moonlight eşleştirme tamamlanıyor...")
+                    elif ssh_msg:
+                        last_pin_detail = ssh_msg
 
             sleep_fn(0.5)
 
@@ -450,6 +512,8 @@ def auto_pair_moonlight(
             return False, f"Sunshine PIN onaylandı ancak Moonlight eşleştirmeyi tamamlayamadı ({host})."
         if exit_detail:
             return False, f"Otomatik PIN eşleştirme başarısız ({host}): {exit_detail}"
+        if last_pin_detail:
+            return False, f"Otomatik PIN eşleştirme zaman aşımına uğradı ({host}): {last_pin_detail}"
         return False, f"Otomatik PIN eşleştirme zaman aşımına uğradı ({host})."
     finally:
         if proc is not None and proc.poll() is None:

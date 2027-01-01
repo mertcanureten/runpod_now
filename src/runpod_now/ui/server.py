@@ -39,6 +39,7 @@ from runpod_now.providers.runpod import RunPodProvider
 from runpod_now.session import SessionManager
 from runpod_now.state import StateStore
 from runpod_now.sync.vault import SaveVault
+from runpod_now.tunnel import ensure_tunnel_for_pod, get_active_tunnel, stop_active_tunnel
 
 def _resolve_static_dir() -> Path:
     b_dir = bundled_resource_dir()
@@ -215,6 +216,8 @@ class DashboardController:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self.moonlight_launcher is launch_moonlight:
+            stop_active_tunnel()
 
     def load_cfg(self) -> AppConfig:
         return load_config(self.config_path)
@@ -468,6 +471,7 @@ class DashboardController:
 
         active_payload: dict[str, Any] | None = None
         if active is not None and active.active:
+            active_tunnel = get_active_tunnel(active.pod.pod_id)
             active_payload = {
                 "session_id": active.session_id,
                 "pod_id": active.pod.pod_id,
@@ -479,8 +483,17 @@ class DashboardController:
                 "public_ip": active.pod.public_ip,
                 "ssh_port": active.pod.ssh_port,
                 "tailscale_ip": active.pod.tailscale_ip,
-                "moonlight_endpoint": active.pod.moonlight_endpoint(),
-                "sunshine_web_url": active.pod.sunshine_web_url(),
+                "moonlight_endpoint": (
+                    active_tunnel.moonlight_host
+                    if active_tunnel is not None
+                    else active.pod.moonlight_endpoint()
+                ),
+                "sunshine_web_url": (
+                    active_tunnel.sunshine_web_url
+                    if active_tunnel is not None
+                    else active.pod.sunshine_web_url()
+                ),
+                "tunnel_active": active_tunnel is not None,
                 "sunshine_user": str(active.metadata.get("sunshine_user") or "gamer"),
                 "sunshine_password": str(active.metadata.get("sunshine_password") or ""),
                 "moonlight_paired": bool(active.metadata.get("moonlight_paired", False)),
@@ -768,6 +781,20 @@ class DashboardController:
         if active is None or not active.active:
             return False, "Aktif oturum bulunamadı."
         endpoint = active.pod.moonlight_endpoint()
+        sun_web = active.pod.sunshine_web_url()
+        if (
+            not active.pod.tailscale_ip
+            and self.moonlight_launcher is launch_moonlight
+            and active.pod.public_ip
+            and active.pod.ssh_port
+        ):
+            try:
+                tunnel = ensure_tunnel_for_pod(active.pod, cfg, log_fn=self.append_log)
+                if tunnel is not None:
+                    endpoint = tunnel.moonlight_host
+                    sun_web = tunnel.sunshine_web_url
+            except Exception as tun_exc:
+                self.append_log(f"Yerel akış tüneli uyarısı ({tun_exc}); genel port kullanılıyor.")
         if not endpoint:
             return False, "Pod henüz bağlantı adresine sahip değil."
         with self._lock:
@@ -782,7 +809,6 @@ class DashboardController:
         )
         sun_user = str(active.metadata.get("sunshine_user") or "gamer")
         sun_pass = str(active.metadata.get("sunshine_password") or "")
-        sun_web = active.pod.sunshine_web_url()
         already_paired = bool(active.metadata.get("moonlight_paired", False))
 
         if pair_only:

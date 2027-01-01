@@ -39,6 +39,7 @@ from runpod_now.providers.runpod import (
 from runpod_now.state import StateStore
 from runpod_now.sync.transport import ParamikoTransport, RemoteTransport
 from runpod_now.sync.vault import SaveVault
+from runpod_now.tunnel import ensure_tunnel_for_pod, stop_active_tunnel
 
 REMOTE_HYDRATE_ARCHIVE = "/workspace/saves_staging/hydrate.tar.gz"
 REMOTE_BACKUP_ARCHIVE = "/workspace/saves_staging/backup.tar.gz"
@@ -264,7 +265,7 @@ class SessionManager:
         self,
         pod_id: str,
         timeout_sec: int = 420,
-        no_runtime_timeout_sec: int = 120,
+        no_runtime_timeout_sec: int = 240,
     ) -> PodInfo:
         started_wait = time.monotonic()
         deadline = started_wait + max(5, timeout_sec)
@@ -298,7 +299,7 @@ class SessionManager:
                     )
                 if (
                     pod.status.upper() == "RUNNING"
-                    and pod.uptime_seconds is None
+                    and (pod.uptime_seconds is None or pod.uptime_seconds == 0)
                     and not pod.public_ip
                     and (time.monotonic() - started_wait) >= no_rt_limit
                 ):
@@ -373,11 +374,32 @@ class SessionManager:
         sunshine_pass: str,
     ) -> Callable[[str, str], tuple[bool, str]]:
         def submit(pin: str, client_name: str) -> tuple[bool, str]:
-            body = json.dumps({"pin": pin, "name": client_name})
             creds = f"{sunshine_user}:{sunshine_pass}"
+            q_creds = shlex.quote(creds)
+            get_res = transport.run(
+                f"curl -sk -m 5 -u {q_creds} https://127.0.0.1:47990/api/pin",
+                timeout_sec=10,
+            )
+            payload_dict: dict[str, str] = {"pin": pin, "name": client_name}
+            if get_res.exit_code == 0 and (get_res.stdout or "").strip():
+                try:
+                    get_data = json.loads(get_res.stdout.strip())
+                except Exception:
+                    get_data = None
+                if isinstance(get_data, dict) and isinstance(get_data.get("pairings"), list):
+                    pairings = get_data["pairings"]
+                    if not pairings:
+                        return False, "no pending pairing yet"
+                    latest = pairings[-1]
+                    if isinstance(latest, dict) and latest.get("id"):
+                        payload_dict["pairing_id"] = str(latest["id"])
+                    else:
+                        return False, "pending pairing missing id"
+
+            body = json.dumps(payload_dict)
             cmd = (
                 "curl -sk -m 5 -u "
-                f"{shlex.quote(creds)} "
+                f"{q_creds} "
                 "-X POST https://127.0.0.1:47990/api/pin "
                 "-H 'Content-Type: application/json' "
                 f"-d {shlex.quote(body)}"
@@ -630,6 +652,7 @@ class SessionManager:
             pair_attempted = False
             pair_ok = True
             pair_msg = ""
+            active_tunnel = None
             tried_labels: list[str] = []
             last_err: Exception | None = None
             boot_attempts = 0
@@ -706,7 +729,7 @@ class SessionManager:
                     transport = self.transport_factory(pod, self.config)
                     try:
                         self.log(f"SSH bağlantısı kuruluyor ({pod.public_ip}:{pod.ssh_port})...")
-                        transport.wait_ready(timeout_sec=self.config.ssh.ready_timeout_sec)
+                        transport.wait_ready(timeout_sec=min(self.config.ssh.ready_timeout_sec, 150))
                         ts_ip = self._detect_tailscale_ip(transport)
                         if ts_ip:
                             pod.tailscale_ip = ts_ip
@@ -723,7 +746,32 @@ class SessionManager:
                             hydrated=(hydrated_id is not None),
                         )
 
-                        endpoint = pod.moonlight_endpoint()
+                        if (
+                            not pod.tailscale_ip
+                            and self.transport_factory is default_transport_factory
+                            and pod.public_ip
+                            and pod.ssh_port
+                        ):
+                            try:
+                                active_tunnel = ensure_tunnel_for_pod(
+                                    pod,
+                                    self.config,
+                                    log_fn=self.log,
+                                )
+                            except Exception as tun_exc:
+                                active_tunnel = None
+                                self.log(f"Yerel akış tüneli uyarısı ({tun_exc}); genel port kullanılıyor.")
+
+                        endpoint = (
+                            active_tunnel.moonlight_host
+                            if active_tunnel is not None
+                            else pod.moonlight_endpoint()
+                        )
+                        web_url_target = (
+                            active_tunnel.sunshine_web_url
+                            if active_tunnel is not None
+                            else pod.sunshine_web_url()
+                        )
                         if (
                             should_launch
                             and endpoint
@@ -736,7 +784,7 @@ class SessionManager:
                                 pair_ok, pair_msg = self.moonlight_pairer(
                                     endpoint,
                                     self.config.moonlight,
-                                    sunshine_web_url=pod.sunshine_web_url(),
+                                    sunshine_web_url=web_url_target,
                                     sunshine_user=sunshine_user,
                                     sunshine_password=sunshine_pass,
                                     ssh_pin_submitter=self._make_ssh_pin_submitter(
@@ -779,8 +827,16 @@ class SessionManager:
             session.last_snapshot_id = hydrated_id
             self.state.set_active(session)
 
-            moonlight_host = pod.moonlight_endpoint()
-            moonlight_web_ui = pod.sunshine_web_url()
+            moonlight_host = (
+                active_tunnel.moonlight_host
+                if active_tunnel is not None
+                else pod.moonlight_endpoint()
+            )
+            moonlight_web_ui = (
+                active_tunnel.sunshine_web_url
+                if active_tunnel is not None
+                else pod.sunshine_web_url()
+            )
 
             launched = False
             msg = "Otomatik başlatma kapalı."
@@ -866,6 +922,8 @@ class SessionManager:
                     transport.close()
 
             self.log(f"Ephemeral pod {session.pod.pod_id} sonlandırılıyor...")
+            if self.transport_factory is default_transport_factory:
+                stop_active_tunnel()
             terminated = self.provider.terminate_pod(session.pod.pod_id)
 
             now = datetime.now(timezone.utc)

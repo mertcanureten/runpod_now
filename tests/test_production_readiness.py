@@ -29,6 +29,7 @@ from runpod_now.providers.runpod import (
 from runpod_now.session import SessionManager
 from runpod_now.state import StateStore
 from runpod_now.sync.vault import SaveVault
+from runpod_now.tunnel import LocalStreamTunnel, pack_udp_frame, read_udp_frame
 from runpod_now.ui.server import DashboardController, create_http_server, dispatch_http_request
 
 
@@ -763,24 +764,36 @@ def test_auto_pair_moonlight_retries_pin_and_verifies_auth_and_payload(tmp_path:
     cfg = MoonlightConfig(executable_path=str(fake_exe))
 
     pin_attempts: list[dict] = []
+    get_pin_calls = 0
     auth_headers: list[str] = []
     captured_cmd: list[str] = []
     proc = _FakePopenProc([None, None, None, None, 0])
+    fake_pairing_id = "0123456789abcdef0123456789abcdef"
 
     def fake_popen(cmd, **_kwargs):
         captured_cmd.extend(cmd)
         return proc
 
     def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal get_pin_calls
         if req.url.path == "/api/clients/list":
             return httpx.Response(200, json={"named_certs": []})
-        if req.url.path == "/api/pin":
+        if req.url.path == "/serverinfo":
+            return httpx.Response(200, text="<root/>")
+        if req.url.path == "/api/pin" and req.method == "GET":
+            get_pin_calls += 1
+            auth_headers.append(req.headers.get("Authorization", ""))
+            # First GET has no pending pairing yet; second GET returns Sunshine v2026 pairing_id
+            if get_pin_calls == 1:
+                return httpx.Response(200, json={"pairings": []})
+            return httpx.Response(200, json={"pairings": [{"id": fake_pairing_id, "name": "roth"}]})
+        if req.url.path == "/api/pin" and req.method == "POST":
             auth_headers.append(req.headers.get("Authorization", ""))
             body = json.loads(req.content.decode("utf-8"))
             pin_attempts.append(body)
-            # First attempt returns status=false (pairing request not ready yet)
+            # First POST returns status=false; second POST succeeds
             if len(pin_attempts) == 1:
-                return httpx.Response(200, json={"status": False, "error": "no pending pair"})
+                return httpx.Response(200, json={"status": False, "error": "retry"})
             return httpx.Response(200, json={"status": True})
         return httpx.Response(404)
 
@@ -803,8 +816,13 @@ def test_auto_pair_moonlight_retries_pin_and_verifies_auth_and_payload(tmp_path:
     assert captured_cmd[3] == "--pin"
     cli_pin = captured_cmd[4]
     assert len(cli_pin) == 4 and cli_pin.isdigit()
+    assert get_pin_calls >= 3
     assert len(pin_attempts) == 2
-    assert pin_attempts[1] == {"pin": cli_pin, "name": "mac-test-client"}
+    assert pin_attempts[1] == {
+        "pairing_id": fake_pairing_id,
+        "pin": cli_pin,
+        "name": "mac-test-client",
+    }
     assert all(h.startswith("Basic ") for h in auth_headers)
     assert any("PIN otomatik onaylandı" in line for line in logs)
 
@@ -1323,6 +1341,28 @@ def test_wait_for_pod_network_fast_fails_when_runtime_stays_null(tmp_path: Path,
     with pytest.raises(RuntimeError, match="konteyner başlatamadı"):
         mgr._wait_for_pod_network("pod_stuck", timeout_sec=300, no_runtime_timeout_sec=120)
 
+    class ZeroUptimeProvider(NullRuntimeProvider):
+        def get_pod(self, pod_id: str) -> PodInfo | None:
+            return PodInfo(
+                pod_id=pod_id,
+                name="runpod-now-zero-rt",
+                status="RUNNING",
+                uptime_seconds=0,
+                supports_public_ip=True,
+                ports=[],
+            )
+
+    clock["t"] = 0.0
+    mgr_zero = SessionManager(
+        AppConfig(),
+        provider=ZeroUptimeProvider(),
+        state_store=StateStore(tmp_path / "s_zero.json"),
+        vault=SaveVault(tmp_path / "v_zero"),
+        sleep_fn=lambda _: None,
+    )
+    with pytest.raises(RuntimeError, match="konteyner başlatamadı"):
+        mgr_zero._wait_for_pod_network("pod_zero", timeout_sec=300, no_runtime_timeout_sec=120)
+
 
 def test_session_up_retries_next_gpu_when_sunshine_fails_to_start(tmp_path: Path) -> None:
     class _TwoGpuProvider:
@@ -1424,3 +1464,167 @@ def test_session_up_retries_next_gpu_when_sunshine_fails_to_start(tmp_path: Path
     assert prov.terminated == ["pod_1"]
     assert res.session.pod.pod_id == "pod_2"
     assert res.moonlight_launched is True
+
+
+def test_auto_pair_moonlight_legacy_fallback_without_get_pin(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "Moonlight"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg = MoonlightConfig(executable_path=str(fake_exe))
+
+    sent_payloads: list[dict] = []
+    proc = _FakePopenProc([None, None, 0])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/clients/list":
+            return httpx.Response(200, json={"named_certs": []})
+        if req.url.path == "/serverinfo":
+            return httpx.Response(200, text="<root/>")
+        if req.url.path == "/api/pin" and req.method == "GET":
+            return httpx.Response(404)
+        if req.url.path == "/api/pin" and req.method == "POST":
+            sent_payloads.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(200, json={"status": True})
+        return httpx.Response(404)
+
+    ok, _msg = auto_pair_moonlight(
+        "127.0.0.1",
+        cfg,
+        sunshine_web_url="https://127.0.0.1:47990",
+        sunshine_user="gamer",
+        sunshine_password="pw",
+        pin="7890",
+        client_name="legacy-client",
+        popen_fn=lambda *_a, **_kw: proc,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+    )
+    assert ok is True
+    assert sent_payloads == [{"pin": "7890", "name": "legacy-client"}]
+
+
+def test_udp_frame_pack_and_read_roundtrip() -> None:
+    stream = bytearray()
+    stream.extend(pack_udp_frame(47998, b"video-packet-1"))
+    stream.extend(pack_udp_frame(48000, b"audio"))
+    stream.extend(pack_udp_frame(47999, b""))
+
+    def read_exact(n: int) -> bytes | None:
+        if len(stream) < n:
+            return None
+        out = bytes(stream[:n])
+        del stream[:n]
+        return out
+
+    assert read_udp_frame(read_exact) == (47998, b"video-packet-1")
+    assert read_udp_frame(read_exact) == (48000, b"audio")
+    assert read_udp_frame(read_exact) == (47999, b"")
+    assert read_udp_frame(read_exact) is None
+
+
+def test_local_stream_tunnel_relays_tcp_and_udp_bidirectionally(tmp_path: Path) -> None:
+    import queue
+    import socket
+
+    # 1. TCP bridge loopback test (socketpair acts as fake Paramiko direct-tcpip channel)
+    tunnel = LocalStreamTunnel(
+        ssh_host="127.0.0.1",
+        ssh_port=22,
+        ssh_user="root",
+        ssh_private_key=tmp_path / "unused_key",
+        pod_id="pod_loopback",
+    )
+
+    remote_a, remote_b = socket.socketpair()
+    local_a, local_b = socket.socketpair()
+
+    class _FakeTransport:
+        def is_active(self) -> bool:
+            return True
+
+        def open_channel(self, _kind: str, _dest, _src, timeout: float = 10):
+            return remote_a
+
+    def _tcp_echo_server() -> None:
+        try:
+            data = remote_b.recv(4096)
+            if data:
+                remote_b.sendall(b"ECHO:" + data)
+        finally:
+            remote_b.close()
+
+    t_echo = threading.Thread(target=_tcp_echo_server, daemon=True)
+    t_echo.start()
+    t_bridge = threading.Thread(
+        target=tunnel._bridge_tcp_conn,
+        args=(local_b, ("127.0.0.1", 0), _FakeTransport(), 47989),
+        daemon=True,
+    )
+    t_bridge.start()
+
+    try:
+        local_a.settimeout(3.0)
+        local_a.sendall(b"serverinfo")
+        assert local_a.recv(4096) == b"ECHO:serverinfo"
+    finally:
+        local_a.close()
+        t_bridge.join(timeout=2.0)
+        t_echo.join(timeout=2.0)
+
+    # 2. UDP framed relay loopback test (in-memory fake Paramiko exec channel)
+    class _FakeUdpChannel:
+        def __init__(self) -> None:
+            self.closed = False
+            self._q: queue.Queue[bytes | None] = queue.Queue()
+            self._timeout = 0.5
+
+        def settimeout(self, t: float) -> None:
+            self._timeout = t
+
+        def sendall(self, data: bytes) -> None:
+            if not self.closed:
+                self._q.put(bytes(data))
+
+        def recv(self, _n: int) -> bytes:
+            try:
+                item = self._q.get(timeout=self._timeout)
+            except queue.Empty:
+                raise socket.timeout()
+            if item is None:
+                return b""
+            return item
+
+        def close(self) -> None:
+            self.closed = True
+            self._q.put(None)
+
+    fake_chan = _FakeUdpChannel()
+    udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_srv.bind(("127.0.0.1", 0))
+    udp_srv.settimeout(0.2)
+    relay_port = udp_srv.getsockname()[1]
+    tunnel._udp_sockets[relay_port] = udp_srv
+
+    t_up = threading.Thread(
+        target=tunnel._udp_local_to_ssh_loop,
+        args=(relay_port, udp_srv, fake_chan),
+        daemon=True,
+    )
+    t_down = threading.Thread(
+        target=tunnel._udp_ssh_to_local_loop,
+        args=(fake_chan,),
+        daemon=True,
+    )
+    t_up.start()
+    t_down.start()
+
+    udp_cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_cli.settimeout(3.0)
+    try:
+        udp_cli.sendto(b"MOONLIGHT_UDP_PING", ("127.0.0.1", relay_port))
+        reply, _addr = udp_cli.recvfrom(4096)
+        assert reply == b"MOONLIGHT_UDP_PING"
+    finally:
+        tunnel.stop()
+        udp_cli.close()
+        t_up.join(timeout=2.0)
+        t_down.join(timeout=2.0)
