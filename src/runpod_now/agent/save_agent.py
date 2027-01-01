@@ -446,12 +446,54 @@ def hydrate_from_snapshot(
             state_src = sun_src / "sunshine_state.json"
             if state_src.is_file():
                 state_dst = sunshine_cfg_dir / "sunshine_state.json"
-                shutil.copy2(state_src, state_dst)
+                pairing_keys = ("uniqueid", "named_devices", "named_certs", "root")
+                cred_keys = ("username", "password", "salt")
+                src_data: dict[str, object] | None = None
+                dst_data: dict[str, object] | None = None
                 try:
-                    os.chmod(state_dst, 0o600)
-                except OSError:
-                    pass
-                sunshine_restored = True
+                    loaded_src = json.loads(state_src.read_text(encoding="utf-8"))
+                    if isinstance(loaded_src, dict):
+                        src_data = loaded_src
+                except Exception:
+                    src_data = None
+                if state_dst.is_file():
+                    try:
+                        loaded_dst = json.loads(state_dst.read_text(encoding="utf-8"))
+                        if isinstance(loaded_dst, dict):
+                            dst_data = loaded_dst
+                    except Exception:
+                        dst_data = None
+
+                has_pairing_data = bool(
+                    src_data is not None and any(k in src_data for k in pairing_keys)
+                )
+                if src_data is not None and dst_data is not None:
+                    if has_pairing_data:
+                        merged = dict(src_data)
+                        for ck in cred_keys:
+                            if ck in dst_data:
+                                merged[ck] = dst_data[ck]
+                        state_dst.write_text(json.dumps(merged, indent=4), encoding="utf-8")
+                        try:
+                            os.chmod(state_dst, 0o600)
+                        except OSError:
+                            pass
+                        sunshine_restored = True
+                    # If snapshot has no pairing keys, leave new pod's sunshine_state.json untouched
+                elif not state_dst.is_file() and has_pairing_data:
+                    shutil.copy2(state_src, state_dst)
+                    try:
+                        os.chmod(state_dst, 0o600)
+                    except OSError:
+                        pass
+                    sunshine_restored = True
+                elif not state_dst.is_file() and src_data is None:
+                    shutil.copy2(state_src, state_dst)
+                    try:
+                        os.chmod(state_dst, 0o600)
+                    except OSError:
+                        pass
+                    sunshine_restored = True
             creds_src = sun_src / "credentials"
             if creds_src.is_dir():
                 creds_dst = sunshine_cfg_dir / "credentials"

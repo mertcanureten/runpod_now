@@ -140,6 +140,62 @@ def _resolve_moonlight_exe(cfg: MoonlightConfig) -> tuple[Path | None, str | Non
     return exe, None
 
 
+def _list_sunshine_clients(
+    client: httpx.Client,
+    sunshine_web_url: str,
+    user: str,
+    password: str,
+) -> tuple[bool, set[str]]:
+    """Query Sunshine's `/api/clients/list` returning `(reachable, paired_client_names)`."""
+    url = f"{sunshine_web_url.rstrip('/')}/api/clients/list"
+    try:
+        resp = client.get(url, auth=(user, password))
+    except httpx.HTTPError:
+        return False, set()
+
+    names: set[str] = set()
+    if resp.status_code == 200:
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            for key in ("named_certs", "named_devices"):
+                items = data.get(key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and item.get("name"):
+                            names.add(str(item["name"]))
+    return True, names
+
+
+def _extract_recent_moonlight_log_error(since_epoch: float) -> str | None:
+    """Best-effort scan of recent `/tmp/Moonlight-*.log` files for connection failure details."""
+    log_dir = Path("/tmp")
+    try:
+        candidates = sorted(
+            log_dir.glob("Moonlight-*.log"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+
+    for log_path in candidates[:4]:
+        try:
+            if log_path.stat().st_mtime < (since_epoch - 1.0):
+                continue
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "ConnectionRefusedError" in text:
+            return "bağlantı reddedildi (ConnectionRefusedError — Sunshine portu kapalı olabilir)"
+        for line in reversed(text.splitlines()):
+            if "Qt Critical:" in line:
+                return line.split("Qt Critical:", 1)[1].strip()
+    return None
+
+
 def _submit_sunshine_pin_https(
     client: httpx.Client,
     sunshine_web_url: str,
@@ -242,18 +298,49 @@ def auto_pair_moonlight(
     )
     proc: Any = None
     try:
-        # 1. Wait briefly for Sunshine HTTPS Web API to come online
+        # 1. Wait briefly for Sunshine HTTPS Web API to come online and snapshot paired clients
+        sunshine_ready = False
+        initial_clients: set[str] = set()
         if sunshine_web_url:
             ready_deadline = time.monotonic() + max(0.0, readiness_timeout_sec)
-            clients_url = f"{sunshine_web_url.rstrip('/')}/api/clients/list"
             while time.monotonic() < ready_deadline:
-                try:
-                    client.get(clients_url, auth=(sunshine_user, sunshine_password))
+                reachable, names = _list_sunshine_clients(
+                    client,
+                    sunshine_web_url,
+                    sunshine_user,
+                    sunshine_password,
+                )
+                if reachable:
+                    sunshine_ready = True
+                    initial_clients = names
                     break
+                sleep_fn(0.6)
+
+            if not sunshine_ready and ssh_pin_submitter is None:
+                return (
+                    False,
+                    f"Sunshine Web API erişilemiyor ({sunshine_web_url}); port 47989/47990 kapalı olabilir.",
+                )
+
+            if sunshine_ready:
+                probe_url = (
+                    f"http://{host}/serverinfo"
+                    if ":" in host
+                    else f"http://{host}:47989/serverinfo"
+                )
+                try:
+                    client.get(probe_url)
+                except httpx.ConnectError:
+                    return (
+                        False,
+                        f"Sunshine yayın portuna erişilemedi ({host}); bağlantı reddedildi.",
+                    )
                 except httpx.HTTPError:
-                    sleep_fn(0.6)
+                    # Non-connect errors (e.g. read timeout/protocol quirk) still allow Moonlight CLI attempt
+                    pass
 
         # 2. Launch Moonlight CLI pairing with our chosen 4-digit PIN
+        launch_wall = time.time()
         cmd = build_moonlight_command(exe, host, cfg, pair_only=True, pin=chosen_pin)
         proc = popen_fn(
             cmd,
@@ -278,9 +365,36 @@ def auto_pair_moonlight(
                     out, err = "", ""
                 combined = f"{out or ''}\n{err or ''}".strip()
                 low = combined.lower()
-                if rc == 0 or "already paired" in low or "zaten eşleştirildi" in low:
+                already_paired = "already paired" in low or "zaten eşleştirildi" in low
+                if (pin_accepted and rc == 0) or already_paired:
                     return True, f"Moonlight otomatik eşleştirildi ({host})"
-                exit_detail = combined or f"exit={rc}"
+                if rc == 0 and sunshine_web_url:
+                    ok_list, after_clients = _list_sunshine_clients(
+                        client,
+                        sunshine_web_url,
+                        sunshine_user,
+                        sunshine_password,
+                    )
+                    if ok_list and (
+                        target_client_name in after_clients
+                        or len(after_clients) > len(initial_clients)
+                    ):
+                        return True, f"Moonlight otomatik eşleştirildi ({host})"
+
+                log_err = (
+                    _extract_recent_moonlight_log_error(launch_wall)
+                    if popen_fn is subprocess.Popen
+                    else None
+                )
+                exit_detail = (
+                    log_err
+                    or combined
+                    or (
+                        "Moonlight eşleştirmeyi tamamlamadı (PIN onaylanmadı)"
+                        if rc == 0
+                        else f"exit={rc}"
+                    )
+                )
                 break
 
             if not pin_accepted:

@@ -20,7 +20,12 @@ from runpod_now.library import GameLibraryStore
 from runpod_now.models import CloudType, GpuOffer, PodInfo, PortMapping, SessionRecord
 from runpod_now.moonlight import auto_pair_moonlight, build_moonlight_command, find_moonlight_executable
 from runpod_now.providers.base import PodLaunchSpec
-from runpod_now.providers.runpod import RunPodApiError, RunPodProvider, select_best_gpu_from_offers
+from runpod_now.providers.runpod import (
+    RunPodApiError,
+    RunPodProvider,
+    rank_eligible_gpus_from_offers,
+    select_best_gpu_from_offers,
+)
 from runpod_now.session import SessionManager
 from runpod_now.state import StateStore
 from runpod_now.sync.vault import SaveVault
@@ -1068,3 +1073,354 @@ def test_dashboard_trigger_moonlight_auto_pairs_once_and_caches(tmp_path: Path) 
         ]
     finally:
         controller.stop()
+
+
+def test_rank_eligible_gpus_filters_mig_and_compute_only_and_matches_short_names() -> None:
+    offers = [
+        GpuOffer(
+            gpu_id="NVIDIA RTX PRO 6000 MIG 24GB",
+            display_name="PRO 6000 MIG 24GB",
+            vram_gb=24,
+            secure_price_usd=0.69,
+            available=True,
+            stock_status="High",
+        ),
+        GpuOffer(
+            gpu_id="NVIDIA A100-SXM4-80GB",
+            display_name="A100 SXM",
+            vram_gb=80,
+            secure_price_usd=0.89,
+            available=True,
+            stock_status="High",
+        ),
+        GpuOffer(
+            gpu_id="NVIDIA H100 80GB HBM3",
+            display_name="H100 SXM",
+            vram_gb=80,
+            secure_price_usd=1.99,
+            available=True,
+            stock_status="High",
+        ),
+        GpuOffer(
+            gpu_id="NVIDIA L40S",
+            display_name="L40S",
+            vram_gb=48,
+            secure_price_usd=0.79,
+            available=True,
+            stock_status="High",
+        ),
+        GpuOffer(
+            gpu_id="NVIDIA GeForce RTX 4090",
+            display_name="RTX 4090",
+            vram_gb=24,
+            secure_price_usd=0.69,
+            available=True,
+            stock_status="Medium",
+        ),
+        GpuOffer(
+            gpu_id="NVIDIA RTX 4000 Ada Generation",
+            display_name="RTX 4000 Ada",
+            vram_gb=20,
+            secure_price_usd=0.26,
+            available=True,
+            stock_status="Low",
+        ),
+    ]
+    prefs = [
+        "NVIDIA GeForce RTX 5080",
+        "NVIDIA RTX 4000 Ada Generation",
+        "NVIDIA GeForce RTX 3090",
+        "NVIDIA GeForce RTX 4090",
+    ]
+    ranked = rank_eligible_gpus_from_offers(
+        offers,
+        preferences=prefs,
+        max_hourly_price_usd=1.00,
+        min_vram_gb=16,
+        cloud_type=CloudType.SECURE,
+    )
+    assert [g.display_name for g in ranked] == ["RTX 4000 Ada", "RTX 4090", "L40S"]
+
+
+def test_auto_pair_moonlight_rejects_zero_exit_without_pin_acceptance_or_sunshine(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "Moonlight"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    cfg = MoonlightConfig(executable_path=str(fake_exe))
+
+    # Case 1: Sunshine unreachable and no SSH submitter -> fails immediately without spawning Moonlight
+    spawned = False
+
+    def should_not_spawn(*_a, **_kw):
+        nonlocal spawned
+        spawned = True
+        return _FakePopenProc([0])
+
+    def refused_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    ok1, msg1 = auto_pair_moonlight(
+        "69.8.146.173:11886",
+        cfg,
+        sunshine_web_url="https://69.8.146.173:11887",
+        sunshine_user="gamer",
+        sunshine_password="pw",
+        readiness_timeout_sec=0.5,
+        popen_fn=should_not_spawn,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(refused_handler)),
+        sleep_fn=lambda _: None,
+    )
+    assert ok1 is False
+    assert spawned is False
+    assert "erişilemiyor" in msg1
+
+    # Case 2: Moonlight exits rc=0 BEFORE PIN accepted and client not in Sunshine list -> False!
+    def open_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/clients/list":
+            return httpx.Response(200, json={"named_certs": []})
+        if req.url.path == "/serverinfo":
+            return httpx.Response(200, text="<root/>")
+        return httpx.Response(200, json={"status": False})
+
+    ok2, msg2 = auto_pair_moonlight(
+        "69.8.146.173:11886",
+        cfg,
+        sunshine_web_url="https://69.8.146.173:11887",
+        sunshine_user="gamer",
+        sunshine_password="pw",
+        client_name="mac-client",
+        popen_fn=lambda *_a, **_kw: _FakePopenProc([0]),
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(open_handler)),
+        sleep_fn=lambda _: None,
+    )
+    assert ok2 is False
+    assert "başarısız" in msg2
+
+
+def test_hydrate_preserves_new_pod_sunshine_password_while_merging_pairing(tmp_path: Path) -> None:
+    # 1. Create snapshot containing old pod credentials AND pairing data
+    old_steam = tmp_path / "old_home" / ".local" / "share" / "Steam"
+    old_sun = tmp_path / "old_home" / ".config" / "sunshine"
+    old_steam.mkdir(parents=True)
+    old_sun.mkdir(parents=True)
+    (old_sun / "sunshine_state.json").write_text(
+        json.dumps(
+            {
+                "username": "gamer",
+                "salt": "OLD_SALT",
+                "password": "OLD_PASSWORD_HASH",
+                "uniqueid": "HOST-UUID-123",
+                "named_devices": [{"name": "macbook", "cert": "CERT_PEM"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    arc_paired = tmp_path / "paired.tar.gz"
+    res_paired = create_backup_snapshot(
+        arc_paired,
+        graceful_shutdown=False,
+        sync_steam_config=True,
+        steam_home=old_steam,
+        sunshine_dir=old_sun,
+    )
+
+    new_steam = tmp_path / "new_home" / ".local" / "share" / "Steam"
+    new_sun = tmp_path / "new_home" / ".config" / "sunshine"
+    new_steam.mkdir(parents=True)
+    new_sun.mkdir(parents=True)
+    (new_sun / "sunshine_state.json").write_text(
+        json.dumps({"username": "gamer", "salt": "NEW_SALT", "password": "NEW_PASSWORD_HASH"}),
+        encoding="utf-8",
+    )
+    hydrate_from_snapshot(
+        arc_paired,
+        expected_sha256=res_paired.sha256,
+        sync_steam_config=True,
+        steam_home=new_steam,
+        sunshine_dir=new_sun,
+    )
+    merged = json.loads((new_sun / "sunshine_state.json").read_text(encoding="utf-8"))
+    assert merged["salt"] == "NEW_SALT"
+    assert merged["password"] == "NEW_PASSWORD_HASH"
+    assert merged["uniqueid"] == "HOST-UUID-123"
+    assert merged["named_devices"] == [{"name": "macbook", "cert": "CERT_PEM"}]
+
+    # 2. Snapshot with NO pairing keys must NOT overwrite new pod's sunshine_state.json
+    unpaired_steam = tmp_path / "u_home" / ".local" / "share" / "Steam"
+    unpaired_sun = tmp_path / "u_home" / ".config" / "sunshine"
+    unpaired_steam.mkdir(parents=True)
+    unpaired_sun.mkdir(parents=True)
+    (unpaired_sun / "sunshine_state.json").write_text(
+        json.dumps({"username": "gamer", "salt": "STALE_SALT", "password": "STALE_HASH"}),
+        encoding="utf-8",
+    )
+    arc_unpaired = tmp_path / "unpaired.tar.gz"
+    res_unpaired = create_backup_snapshot(
+        arc_unpaired,
+        graceful_shutdown=False,
+        sync_steam_config=True,
+        steam_home=unpaired_steam,
+        sunshine_dir=unpaired_sun,
+    )
+
+    fresh_steam = tmp_path / "fresh_home" / ".local" / "share" / "Steam"
+    fresh_sun = tmp_path / "fresh_home" / ".config" / "sunshine"
+    fresh_steam.mkdir(parents=True)
+    fresh_sun.mkdir(parents=True)
+    (fresh_sun / "sunshine_state.json").write_text(
+        json.dumps({"username": "gamer", "salt": "FRESH_SALT", "password": "FRESH_HASH"}),
+        encoding="utf-8",
+    )
+    hydrate_from_snapshot(
+        arc_unpaired,
+        expected_sha256=res_unpaired.sha256,
+        sync_steam_config=True,
+        steam_home=fresh_steam,
+        sunshine_dir=fresh_sun,
+    )
+    kept = json.loads((fresh_sun / "sunshine_state.json").read_text(encoding="utf-8"))
+    assert kept == {"username": "gamer", "salt": "FRESH_SALT", "password": "FRESH_HASH"}
+
+
+def test_wait_for_pod_network_fast_fails_when_runtime_stays_null(tmp_path: Path, monkeypatch) -> None:
+    clock = {"t": 0.0}
+
+    def fake_monotonic() -> float:
+        clock["t"] += 25.0
+        return clock["t"]
+
+    monkeypatch.setattr("runpod_now.session.time.monotonic", fake_monotonic)
+
+    class NullRuntimeProvider:
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
+            return []
+
+        def create_pod(self, spec: PodLaunchSpec):
+            raise NotImplementedError
+
+        def get_pod(self, pod_id: str) -> PodInfo | None:
+            return PodInfo(
+                pod_id=pod_id,
+                name="runpod-now-null-rt",
+                status="RUNNING",
+                uptime_seconds=None,
+                supports_public_ip=True,
+                ports=[],
+            )
+
+        def list_pods(self):
+            return []
+
+        def terminate_pod(self, pod_id: str) -> bool:
+            return True
+
+    mgr = SessionManager(
+        AppConfig(),
+        provider=NullRuntimeProvider(),
+        state_store=StateStore(tmp_path / "s.json"),
+        vault=SaveVault(tmp_path / "v"),
+        sleep_fn=lambda _: None,
+    )
+    with pytest.raises(RuntimeError, match="konteyner başlatamadı"):
+        mgr._wait_for_pod_network("pod_stuck", timeout_sec=300, no_runtime_timeout_sec=120)
+
+
+def test_session_up_retries_next_gpu_when_sunshine_fails_to_start(tmp_path: Path) -> None:
+    class _TwoGpuProvider:
+        def __init__(self) -> None:
+            self.created: list[str] = []
+            self.terminated: list[str] = []
+            self.pods: dict[str, PodInfo] = {}
+
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
+            return [
+                GpuOffer(
+                    gpu_id="RTX 4000 Ada",
+                    display_name="RTX 4000 Ada",
+                    vram_gb=20,
+                    community_price_usd=0.20,
+                    available=True,
+                ),
+                GpuOffer(
+                    gpu_id="RTX 4090",
+                    display_name="RTX 4090",
+                    vram_gb=24,
+                    community_price_usd=0.34,
+                    available=True,
+                ),
+            ]
+
+        def create_pod(self, spec: PodLaunchSpec):
+            pid = f"pod_{len(self.created) + 1}"
+            self.created.append(pid)
+            pod = PodInfo(
+                pod_id=pid,
+                name=spec.name,
+                status="RUNNING",
+                gpu_name=spec.gpu_id,
+                hourly_price_usd=0.20 if pid == "pod_1" else 0.34,
+                public_ip="203.0.113.10",
+                ssh_port=30022,
+                ports=[
+                    PortMapping(private_port=22, public_port=30022, ip="203.0.113.10"),
+                    PortMapping(private_port=47989, public_port=31989, ip="203.0.113.10"),
+                    PortMapping(private_port=47990, public_port=31990, ip="203.0.113.10"),
+                ],
+            )
+            self.pods[pid] = pod
+            return pod
+
+        def get_pod(self, pod_id: str):
+            return None if pod_id in self.terminated else self.pods.get(pod_id)
+
+        def list_pods(self):
+            return [p for pid, p in self.pods.items() if pid not in self.terminated]
+
+        def terminate_pod(self, pod_id: str):
+            self.terminated.append(pod_id)
+            return True
+
+    class _SunshineProbeTransport:
+        def __init__(self, pod_id: str) -> None:
+            self.pod_id = pod_id
+
+        def wait_ready(self, timeout_sec: int = 300) -> None:
+            return None
+
+        def run(self, command: str, timeout_sec: int = 180):
+            from runpod_now.sync.transport import CommandResult
+
+            if "RUNPOD_SUNSHINE:" in command:
+                if self.pod_id == "pod_1":
+                    return CommandResult(0, "RUNPOD_SUNSHINE:000:000:0\n", "")
+                return CommandResult(0, "RUNPOD_SUNSHINE:200:200:1\n", "")
+            return CommandResult(0, "", "")
+
+        def upload_file(self, local_path: Path, remote_path: str) -> None:
+            return None
+
+        def download_file(self, remote_path: str, local_path: Path) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    prov = _TwoGpuProvider()
+    cfg = AppConfig()
+    cfg.provider.allowed_datacenters = []
+    state = StateStore(tmp_path / "state.json")
+    mgr = SessionManager(
+        cfg,
+        provider=prov,
+        state_store=state,
+        vault=SaveVault(tmp_path / "v"),
+        transport_factory=lambda p, _c: _SunshineProbeTransport(p.pod_id),
+        sleep_fn=lambda _: None,
+        moonlight_pairer=lambda host, _cfg, **_kw: (True, f"paired {host}"),
+        moonlight_launcher=lambda host, _cfg, **_kw: (True, f"launched {host}"),
+        skip_preflight=True,
+    )
+    res = mgr.up(auto_launch_moonlight=True)
+    assert prov.created == ["pod_1", "pod_2"]
+    assert prov.terminated == ["pod_1"]
+    assert res.session.pod.pod_id == "pod_2"
+    assert res.moonlight_launched is True

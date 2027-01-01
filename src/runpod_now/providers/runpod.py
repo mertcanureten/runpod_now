@@ -152,6 +152,40 @@ STOCK_PRIORITY = {
     "low": 2,
 }
 
+NON_GAMING_GPU_MARKERS = (
+    "mig",
+    "a100",
+    "h100",
+    "h200",
+    "b200",
+    "b100",
+    "mi300",
+    "mi250",
+    "gh200",
+)
+
+
+def is_gaming_compatible_gpu(offer: GpuOffer) -> bool:
+    """Exclude compute-only / MIG GPU slices that lack NVENC video encoding."""
+    combined = f"{offer.display_name} {offer.gpu_id}".lower()
+    return not any(marker in combined for marker in NON_GAMING_GPU_MARKERS)
+
+
+def _preference_rank(offer: GpuOffer, preferences: list[str]) -> int:
+    disp = offer.display_name.lower()
+    gid = offer.gpu_id.lower()
+    for idx, raw_pref in enumerate(preferences):
+        pref = raw_pref.lower()
+        if disp == pref or gid == pref:
+            return idx
+    for idx, raw_pref in enumerate(preferences):
+        pref = raw_pref.lower()
+        if disp and (disp in pref or pref in disp):
+            return idx
+        if gid and (gid in pref or pref in gid):
+            return idx
+    return len(preferences)
+
 
 def rank_eligible_gpus_from_offers(
     offers: list[GpuOffer],
@@ -161,11 +195,13 @@ def rank_eligible_gpus_from_offers(
     min_vram_gb: int,
     cloud_type: CloudType = CloudType.COMMUNITY,
 ) -> list[GpuOffer]:
-    """Return available GPUs matching price and VRAM constraints, ordered by preference, stock, and price."""
+    """Return available gaming-compatible GPUs matching constraints, ordered by preference, stock, and price."""
     eligible: list[GpuOffer] = []
     for offer in offers:
         price = offer.price_for(cloud_type)
         if not offer.available or price is None or price <= 0:
+            continue
+        if not is_gaming_compatible_gpu(offer):
             continue
         if offer.vram_gb < min_vram_gb:
             continue
@@ -173,13 +209,8 @@ def rank_eligible_gpus_from_offers(
             continue
         eligible.append(offer)
 
-    pref_order = {name.lower(): idx for idx, name in enumerate(preferences)}
-
     def rank_key(o: GpuOffer) -> tuple[int, int, float]:
-        p_idx = pref_order.get(
-            o.display_name.lower(),
-            pref_order.get(o.gpu_id.lower(), len(pref_order)),
-        )
+        p_idx = _preference_rank(o, preferences)
         stock_rank = STOCK_PRIORITY.get((o.stock_status or "").strip().lower(), 3)
         return (p_idx, stock_rank, o.price_for(cloud_type) or 999.0)
 

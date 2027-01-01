@@ -260,8 +260,15 @@ class SessionManager:
 
         raise RuntimeError(f"Hiçbir bölgede pod başlatılamadı: {last_exc}") from last_exc
 
-    def _wait_for_pod_network(self, pod_id: str, timeout_sec: int = 420) -> PodInfo:
-        deadline = time.monotonic() + max(5, timeout_sec)
+    def _wait_for_pod_network(
+        self,
+        pod_id: str,
+        timeout_sec: int = 420,
+        no_runtime_timeout_sec: int = 120,
+    ) -> PodInfo:
+        started_wait = time.monotonic()
+        deadline = started_wait + max(5, timeout_sec)
+        no_rt_limit = min(max(5, no_runtime_timeout_sec), max(5, timeout_sec))
         last_pod: PodInfo | None = None
         last_logged_status: str | None = None
         while time.monotonic() < deadline:
@@ -288,6 +295,15 @@ class SessionManager:
                 ):
                     raise RuntimeError(
                         f"Pod {pod_id} çalışıyor ({pod.uptime_seconds}s) ancak public IP/SSH portu atanmadı."
+                    )
+                if (
+                    pod.status.upper() == "RUNNING"
+                    and pod.uptime_seconds is None
+                    and not pod.public_ip
+                    and (time.monotonic() - started_wait) >= no_rt_limit
+                ):
+                    raise RuntimeError(
+                        f"Pod {pod_id} {no_rt_limit}s içinde konteyner başlatamadı (ports=[]); sıradaki GPU deneniyor."
                     )
             self.sleep_fn(4.0)
         raise TimeoutError(
@@ -379,6 +395,72 @@ class SessionManager:
             return False, str(data.get("error") if isinstance(data, dict) else raw)
 
         return submit
+
+    def _ensure_sunshine_ready(
+        self,
+        transport: RemoteTransport,
+        sunshine_user: str,
+        sunshine_pass: str,
+        *,
+        hydrated: bool,
+        timeout_sec: float = 24.0,
+    ) -> None:
+        creds_arg = shlex.quote(f"{sunshine_user}:{sunshine_pass}")
+        probe_cmd = (
+            "HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://127.0.0.1:47989/serverinfo || echo 000); "
+            f"HTTPS_CODE=$(curl -sk -o /dev/null -w '%{{http_code}}' -m 3 -u {creds_arg} https://127.0.0.1:47990/api/clients/list || echo 000); "
+            "PGREP_CNT=$(pgrep -cx sunshine 2>/dev/null || echo 0); "
+            "echo \"RUNPOD_SUNSHINE:${HTTP_CODE}:${HTTPS_CODE}:${PGREP_CNT}\""
+        )
+
+        def parse_probe(stdout: str) -> tuple[str, str, str] | None:
+            for line in stdout.splitlines():
+                if line.startswith("RUNPOD_SUNSHINE:"):
+                    parts = line.split(":")
+                    if len(parts) >= 4:
+                        return parts[1].strip(), parts[2].strip(), parts[3].strip()
+            return None
+
+        res = transport.run(probe_cmd, timeout_sec=15)
+        parsed = parse_probe(res.stdout or "")
+        if parsed is None:
+            return
+
+        http_code, https_code, _pgrep_cnt = parsed
+        if http_code != "000" and https_code == "200" and not hydrated:
+            return
+
+        if hydrated or https_code == "401":
+            creds_inner = (
+                f"sunshine --creds {shlex.quote(sunshine_user)} {shlex.quote(sunshine_pass)} "
+                "/home/gamer/.config/sunshine/sunshine.conf"
+            )
+            reload_cmd = (
+                f"su - gamer -c {shlex.quote(creds_inner)} >/dev/null 2>&1 || true; "
+                "pkill -TERM -x sunshine 2>/dev/null || true"
+            )
+            transport.run(reload_cmd, timeout_sec=15)
+
+        deadline = time.monotonic() + max(2.0, timeout_sec)
+        last_http, last_https = http_code, https_code
+        while time.monotonic() < deadline:
+            self.sleep_fn(2.0)
+            res = transport.run(probe_cmd, timeout_sec=15)
+            parsed = parse_probe(res.stdout or "")
+            if parsed is None:
+                return
+            last_http, last_https, _ = parsed
+            if last_http != "000" and last_https == "200":
+                return
+
+        diag_res = transport.run(
+            "nvidia-smi -L 2>&1 | head -n 2; pgrep -a sunshine 2>&1 | head -n 2",
+            timeout_sec=10,
+        )
+        diag = (diag_res.stdout or diag_res.stderr or "").strip().replace("\n", " | ")
+        raise RuntimeError(
+            f"Pod üzerinde Sunshine yayın servisi başlamadı (47989={last_http}, 47990={last_https}). {diag}".strip()
+        )
 
     def _backup_from_remote(
         self,
@@ -551,7 +633,7 @@ class SessionManager:
             tried_labels: list[str] = []
             last_err: Exception | None = None
             boot_attempts = 0
-            max_boot_attempts = 2 if (not gpu_override and len(gpu_candidates) > 1) else 1
+            max_boot_attempts = 3 if (not gpu_override and len(gpu_candidates) > 1) else 1
 
             for cand_offer, cand_cloud in gpu_candidates:
                 if boot_attempts >= max_boot_attempts:
@@ -634,6 +716,13 @@ class SessionManager:
                         session.last_snapshot_id = hydrated_id
                         self.state.set_active(session)
 
+                        self._ensure_sunshine_ready(
+                            transport,
+                            sunshine_user,
+                            sunshine_pass,
+                            hydrated=(hydrated_id is not None),
+                        )
+
                         endpoint = pod.moonlight_endpoint()
                         if (
                             should_launch
@@ -664,11 +753,16 @@ class SessionManager:
                     finally:
                         transport.close()
                 except Exception as exc:
+                    last_err = exc
                     self.log(f"Kurulum hatası ({exc}); yarım kalan pod {pod.pod_id} fatura yazmaması için siliniyor...")
                     try:
                         provider.terminate_pod(pod.pod_id)
                     except Exception:
                         pass
+                    if boot_attempts < max_boot_attempts:
+                        self.log("Sıradaki uygun GPU deneniyor...")
+                        pod = None
+                        continue
                     session.active = False
                     session.ended_at = datetime.now(timezone.utc)
                     session.metadata["end_reason"] = f"boot_failed: {exc}"
