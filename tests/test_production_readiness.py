@@ -1722,3 +1722,134 @@ def test_auto_pair_moonlight_rejects_step5_failure_when_client_not_persisted(tmp
     )
     assert ok is False
     assert "NAT" in msg or "kaydedilmedi" in msg
+
+
+def test_create_pod_sends_start_ssh_and_support_public_ip() -> None:
+    captured_inputs: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        captured_inputs.append(body["variables"]["input"])
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "podFindAndDeployOnDemand": {
+                        "id": "pod_ssh_1",
+                        "name": "runpod-now-ssh",
+                        "desiredStatus": "CREATED",
+                        "costPerHr": 0.25,
+                        "machine": {"gpuDisplayName": "RTX A4000", "dataCenterId": "EU-RO-1"},
+                        "runtime": {"ports": []},
+                    }
+                }
+            },
+        )
+
+    provider = RunPodProvider("rpa_test", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    spec = PodLaunchSpec(
+        name="runpod-now-ssh",
+        gpu_id="NVIDIA RTX A4000",
+        docker_image="ghcr.io/mertcanureten/runpod-now:latest",
+        cloud_type=CloudType.SECURE,
+        container_disk_gb=25,
+        ephemeral_volume_gb=120,
+    )
+    provider.create_pod(spec)
+    assert len(captured_inputs) == 1
+    assert captured_inputs[0]["startSsh"] is True
+    assert captured_inputs[0]["supportPublicIp"] is True
+
+
+def test_session_up_archives_stale_session_when_retry_exhausts_candidates(tmp_path: Path) -> None:
+    class _FailBootThenNoStockProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.terminated: list[str] = []
+
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
+            return [
+                GpuOffer(
+                    gpu_id="RTX A4000",
+                    display_name="RTX A4000",
+                    vram_gb=16,
+                    community_price_usd=0.17,
+                    available=True,
+                ),
+                GpuOffer(
+                    gpu_id="RTX 4090",
+                    display_name="RTX 4090",
+                    vram_gb=24,
+                    community_price_usd=0.34,
+                    available=True,
+                ),
+            ]
+
+        def create_pod(self, spec: PodLaunchSpec):
+            self.calls += 1
+            if self.calls == 1:
+                return PodInfo(
+                    pod_id="pod_fail_1",
+                    name=spec.name,
+                    status="RUNNING",
+                    gpu_name="RTX A4000",
+                    hourly_price_usd=0.17,
+                    public_ip="203.0.113.2",
+                    ssh_port=22022,
+                    ports=[PortMapping(private_port=22, public_port=22022, ip="203.0.113.2")],
+                )
+            raise RuntimeError("no stock left")
+
+        def get_pod(self, pod_id: str):
+            return PodInfo(
+                pod_id=pod_id,
+                name="runpod-now-fail",
+                status="RUNNING",
+                public_ip="203.0.113.2",
+                ssh_port=22022,
+                ports=[PortMapping(private_port=22, public_port=22022, ip="203.0.113.2")],
+            )
+
+        def list_pods(self):
+            return []
+
+        def terminate_pod(self, pod_id: str):
+            self.terminated.append(pod_id)
+            return True
+
+    class _FailSshTransport:
+        def wait_ready(self, timeout_sec: int = 300) -> None:
+            raise TimeoutError("SSH refused")
+
+        def run(self, command: str, timeout_sec: int = 180):
+            raise NotImplementedError
+
+        def upload_file(self, local_path: Path, remote_path: str) -> None:
+            raise NotImplementedError
+
+        def download_file(self, remote_path: str, local_path: Path) -> None:
+            raise NotImplementedError
+
+        def close(self) -> None:
+            return None
+
+    prov = _FailBootThenNoStockProvider()
+    cfg = AppConfig()
+    cfg.provider.allowed_datacenters = []
+    state = StateStore(tmp_path / "state.json")
+    mgr = SessionManager(
+        cfg,
+        provider=prov,
+        state_store=state,
+        vault=SaveVault(tmp_path / "v"),
+        transport_factory=lambda _p, _c: _FailSshTransport(),
+        sleep_fn=lambda _: None,
+        skip_preflight=True,
+    )
+    with pytest.raises(RuntimeError, match="Hiçbir GPU/bölgede pod başlatılamadı"):
+        mgr.up(auto_launch_moonlight=False)
+    assert prov.terminated == ["pod_fail_1"]
+    assert state.get_active() is None
+    doc = state.load()
+    assert len(doc.history) == 1
+    assert doc.history[0].pod.pod_id == "pod_fail_1"

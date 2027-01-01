@@ -18,6 +18,7 @@ if [[ -n "${PUBLIC_KEY:-}" ]]; then
     echo "[runpod_now] SSH public key configured."
 fi
 
+ssh-keygen -A >/dev/null 2>&1 || true
 /usr/sbin/sshd
 echo "[runpod_now] SSHD started."
 
@@ -69,7 +70,7 @@ chown -R gamer:gamer /workspace/steam /workspace/saves_staging /home/gamer/.loca
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}" || true
 Xvfb "${DISPLAY_VAL}" -screen 0 "${STREAM_RESOLUTION:-1920x1080}x24" +extension RANDR +extension GLX &
 sleep 1
-su - gamer -c "DISPLAY=${DISPLAY_VAL} XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} openbox &"
+su - gamer -c "DISPLAY=${DISPLAY_VAL} XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} openbox &" || true
 
 # 7. Start PulseAudio virtual sink for Moonlight audio capture
 su - gamer -c "XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} pulseaudio --start --exit-idle-time=-1 --load='module-native-protocol-unix socket=${PULSE_SOCKET_VAL} auth-anonymous=1' --load='module-null-sink sink_name=moonlight_sink sink_properties=device.description=MoonlightAudio'" || true

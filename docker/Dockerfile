@@ -1,6 +1,6 @@
 # runpod_now — Headless NVIDIA GPU Gaming Container (Steam + Proton + Sunshine + Ludusavi + Tailscale)
 # Designed for RunPod Ephemeral Pods (Linux GPU containers) streamed to macOS & Windows Moonlight clients.
-FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_VISIBLE_DEVICES=all \
@@ -69,6 +69,10 @@ RUN dpkg --add-architecture i386 && \
       tar \
       gzip \
     && locale-gen en_US.UTF-8 && \
+    mkdir -p /var/run/sshd && \
+    sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config && \
+    sed -i 's/^#*PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config && \
+    ssh-keygen -A && \
     rm -rf /var/lib/apt/lists/*
 
 # Optional Tailscale support (solves NAT/UDP port randomization on RunPod when TAILSCALE_AUTHKEY is set)

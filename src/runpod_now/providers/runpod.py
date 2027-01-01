@@ -448,6 +448,7 @@ class RunPodProvider:
             "ports": spec.ports,
             "volumeMountPath": "/workspace",
             "supportPublicIp": True,
+            "startSsh": True,
             "env": env_list,
         }
         if spec.datacenter_id:

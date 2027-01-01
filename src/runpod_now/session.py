@@ -819,6 +819,11 @@ class SessionManager:
                 break
 
             if pod is None or offer is None or session is None:
+                if session is not None:
+                    session.active = False
+                    session.ended_at = datetime.now(timezone.utc)
+                    session.metadata["end_reason"] = f"boot_failed: {last_err}"
+                    self.state.archive_active(session)
                 raise RuntimeError(
                     f"Hiçbir GPU/bölgede pod başlatılamadı (denenen: {', '.join(tried_labels)}): {last_err}"
                 ) from last_err
