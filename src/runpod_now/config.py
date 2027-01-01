@@ -63,10 +63,12 @@ class ProviderConfig(BaseModel):
     )
     gpu_preferences: list[str] = Field(
         default_factory=lambda: [
+            "NVIDIA GeForce RTX 5080",
             "NVIDIA RTX 4000 Ada Generation",
-            "NVIDIA L4",
             "NVIDIA GeForce RTX 3090",
             "NVIDIA GeForce RTX 4090",
+            "NVIDIA L4",
+            "NVIDIA RTX A5000",
             "NVIDIA RTX A4000",
         ]
     )

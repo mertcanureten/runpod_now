@@ -15,6 +15,16 @@
     presetTouched: false
   };
 
+  const renderCache = {};
+  let overviewInFlight = false;
+  let pollTimerId = null;
+
+  function shouldRender(key, signature) {
+    if (renderCache[key] === signature) return false;
+    renderCache[key] = signature;
+    return true;
+  }
+
   const ROUTE_HEADERS = {
     library: {
       title: "Oyun Kütüphanesi",
@@ -346,8 +356,16 @@
       }
     }
 
+    let lastUiSig = "";
+
     function syncUI() {
       const opts = Array.prototype.slice.call(selectEl.options);
+      const nextSig = String(selectEl.selectedIndex) + "::" + opts.map(function (opt) {
+        return opt.value + "|" + opt.textContent + "|" + (opt.disabled ? "1" : "0");
+      }).join("||");
+      if (nextSig === lastUiSig) return;
+      lastUiSig = nextSig;
+
       const selectedOpt = opts[selectEl.selectedIndex] || opts[0];
       if (selectedOpt) {
         const parts = splitOptionText(selectedOpt.textContent);
@@ -473,6 +491,7 @@
         configurable: true,
         get: function () { return valueDesc.get.call(this); },
         set: function (val) {
+          if (valueDesc.get.call(this) === String(val)) return;
           valueDesc.set.call(this, val);
           syncUI();
         }
@@ -630,6 +649,8 @@
       { label: "Gömülü SSH", ok: env.has_ssh_key, focusId: "cfgApiKey" },
       { label: mlBusy ? "Moonlight Kuruluyor" : "Gömülü Moonlight", ok: env.has_moonlight, focusId: "cfgBitrate" }
     ];
+    const sig = checks.map(function (c) { return c.label + ":" + (c.ok ? 1 : 0); }).join("|");
+    if (!shouldRender("readiness", sig)) return;
     const strip = document.getElementById("readinessStrip");
     strip.innerHTML = checks.map(function (c) {
       const dotCls = c.ok ? "ok" : "warn";
@@ -651,33 +672,41 @@
     const dockActions = document.getElementById("dockActions");
     const liveDot = document.getElementById("navLiveDot");
 
+    const dockSig = active
+      ? ("active:" + active.pod_id + ":" + (active.gpu_name || ""))
+      : (job.running ? ("job:" + (job.active_game_title || "")) : "idle");
+
+    if (shouldRender("dock", dockSig)) {
+      if (active) {
+        liveDot.style.display = "inline-block";
+        dockTitle.textContent = active.gpu_name || "Aktif GPU";
+        dockBadge.className = "pill pos";
+        dockBadge.textContent = "Yayında";
+        dockActions.innerHTML =
+          '<button type="button" class="btn btn-primary" data-action="dock-moonlight">Oyna</button>' +
+          '<button type="button" class="btn btn-danger" data-action="dock-stop">Kapat</button>';
+      } else if (job.running) {
+        liveDot.style.display = "inline-block";
+        dockTitle.textContent = job.active_game_title || "Rig Kuruluyor";
+        dockBadge.className = "pill warn";
+        dockBadge.textContent = "İşlemde";
+        document.getElementById("dockTimer").textContent = "00:00:00";
+        document.getElementById("dockCost").textContent = "$0.0000";
+        dockActions.innerHTML =
+          '<button type="button" class="btn" data-action="dock-view-rig">Günlüğü Gör</button>';
+      } else {
+        liveDot.style.display = "none";
+        dockTitle.textContent = "Sunucu Kapalı";
+        dockBadge.className = "pill";
+        dockBadge.textContent = "$0/saat";
+        document.getElementById("dockTimer").textContent = "00:00:00";
+        document.getElementById("dockCost").textContent = "$0.0000";
+        dockActions.innerHTML =
+          '<button type="button" class="btn btn-primary" data-action="dock-start">Rig Başlat</button>';
+      }
+    }
     if (active) {
-      liveDot.style.display = "inline-block";
-      dockTitle.textContent = active.gpu_name || "Aktif GPU";
-      dockBadge.className = "pill pos";
-      dockBadge.textContent = "Yayında";
-      dockActions.innerHTML =
-        '<button type="button" class="btn btn-primary" data-action="dock-moonlight">Oyna</button>' +
-        '<button type="button" class="btn btn-danger" data-action="dock-stop">Kapat</button>';
       updateLiveTickers();
-    } else if (job.running) {
-      liveDot.style.display = "inline-block";
-      dockTitle.textContent = job.active_game_title || "Rig Kuruluyor";
-      dockBadge.className = "pill warn";
-      dockBadge.textContent = "İşlemde";
-      document.getElementById("dockTimer").textContent = "00:00:00";
-      document.getElementById("dockCost").textContent = "$0.0000";
-      dockActions.innerHTML =
-        '<button type="button" class="btn" data-action="dock-view-rig">Günlüğü Gör</button>';
-    } else {
-      liveDot.style.display = "none";
-      dockTitle.textContent = "Sunucu Kapalı";
-      dockBadge.className = "pill";
-      dockBadge.textContent = "$0/saat";
-      document.getElementById("dockTimer").textContent = "00:00:00";
-      document.getElementById("dockCost").textContent = "$0.0000";
-      dockActions.innerHTML =
-        '<button type="button" class="btn btn-primary" data-action="dock-start">Rig Başlat</button>';
     }
   }
 
@@ -716,33 +745,47 @@
     const banner = document.getElementById("libraryLiveBanner");
     const active = data.active_session;
     const job = data.job;
-    if (active || job.running) {
-      banner.style.display = "block";
-      document.getElementById("libPipelineTrack").innerHTML = buildPipelineHtml(job.stage, Boolean(job.last_error));
-      const stPill = document.getElementById("libBannerStatus");
-      const bTitle = document.getElementById("libBannerTitle");
-      const bMeta = document.getElementById("libBannerMeta");
-      const bActions = document.getElementById("libBannerActions");
+    const lastLog = (job.logs && job.logs.length) ? job.logs[job.logs.length - 1] : "";
+    const bannerSig = JSON.stringify([
+      Boolean(active),
+      active ? active.pod_id : "",
+      active ? active.gpu_name : "",
+      active ? active.active_game_title : "",
+      active ? active.moonlight_endpoint : "",
+      Boolean(job.running),
+      job.stage,
+      Boolean(job.last_error),
+      job.active_game_title || "",
+      job.running ? lastLog : ""
+    ]);
+    if (shouldRender("libBanner", bannerSig)) {
+      if (active || job.running) {
+        banner.style.display = "block";
+        document.getElementById("libPipelineTrack").innerHTML = buildPipelineHtml(job.stage, Boolean(job.last_error));
+        const stPill = document.getElementById("libBannerStatus");
+        const bTitle = document.getElementById("libBannerTitle");
+        const bMeta = document.getElementById("libBannerMeta");
+        const bActions = document.getElementById("libBannerActions");
 
-      if (job.running) {
-        stPill.className = "pill warn";
-        stPill.textContent = "İŞLEMDE";
-        bTitle.textContent = (job.active_game_title ? job.active_game_title + " · " : "") + "Bulut sunucu hazırlanıyor";
-        const lastLog = (job.logs && job.logs.length) ? job.logs[job.logs.length - 1] : "";
-        bMeta.textContent = lastLog;
-        bActions.innerHTML = '<button type="button" class="btn btn-sm" data-action="dock-view-rig">Detaylar</button>';
-      } else if (active) {
-        stPill.className = "pill pos";
-        stPill.textContent = "YAYINDA";
-        bTitle.textContent = (active.active_game_title || "Steam") + " · " + active.gpu_name;
-        bMeta.innerHTML = 'Adres: <code class="token-code">' + esc(active.moonlight_endpoint || "-") + "</code>";
-        bActions.innerHTML =
-          '<button type="button" class="btn btn-sm btn-primary" data-action="dock-moonlight">Moonlight Aç</button>' +
-          '<button type="button" class="btn btn-sm" data-action="quick-checkpoint">Ara Kayıt Al</button>' +
-          '<button type="button" class="btn btn-sm btn-danger" data-action="dock-stop">Kaydet ve Kapat</button>';
+        if (job.running) {
+          stPill.className = "pill warn";
+          stPill.textContent = "İŞLEMDE";
+          bTitle.textContent = (job.active_game_title ? job.active_game_title + " · " : "") + "Bulut sunucu hazırlanıyor";
+          bMeta.textContent = lastLog;
+          bActions.innerHTML = '<button type="button" class="btn btn-sm" data-action="dock-view-rig">Detaylar</button>';
+        } else if (active) {
+          stPill.className = "pill pos";
+          stPill.textContent = "YAYINDA";
+          bTitle.textContent = (active.active_game_title || "Steam") + " · " + active.gpu_name;
+          bMeta.innerHTML = 'Adres: <code class="token-code">' + esc(active.moonlight_endpoint || "-") + "</code>";
+          bActions.innerHTML =
+            '<button type="button" class="btn btn-sm btn-primary" data-action="dock-moonlight">Moonlight Aç</button>' +
+            '<button type="button" class="btn btn-sm" data-action="quick-checkpoint">Ara Kayıt Al</button>' +
+            '<button type="button" class="btn btn-sm btn-danger" data-action="dock-stop">Kaydet ve Kapat</button>';
+        }
+      } else {
+        banner.style.display = "none";
       }
-    } else {
-      banner.style.display = "none";
     }
 
     const q = state.searchQuery.trim().toLowerCase();
@@ -752,6 +795,21 @@
       if (q && g.title.toLowerCase().indexOf(q) < 0 && g.genre.toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
+
+    const gridSig = JSON.stringify([
+      state.libraryFilter,
+      q,
+      Boolean(active),
+      Boolean(job.running),
+      filtered.map(function (g) {
+        return [
+          g.game_id, g.title, g.genre, g.cover_url || "", g.accent_seed || 1,
+          g.moonlight_app || "Steam", g.steam_app_id || 0, g.estimated_install_gb,
+          Boolean(g.fits_ephemeral_disk), Boolean(g.has_verified_save), Boolean(g.pinned)
+        ];
+      })
+    ]);
+    if (!shouldRender("libGrid", gridSig)) return;
 
     const grid = document.getElementById("gamesGrid");
     if (filtered.length === 0) {
@@ -833,7 +891,9 @@
     document.getElementById("kpiRigIdle").textContent = "Boşta kapanma: " + prefs.idle_timeout_minutes + " dk";
     document.getElementById("kpiRigCheckpoint").textContent = "Oto-kayıt: her " + prefs.checkpoint_interval_minutes + " dk";
 
-    document.getElementById("rigPipelineTrack").innerHTML = buildPipelineHtml(job.stage, Boolean(job.last_error));
+    if (shouldRender("rigPipeline", job.stage + "|" + (job.last_error ? "1" : "0"))) {
+      document.getElementById("rigPipelineTrack").innerHTML = buildPipelineHtml(job.stage, Boolean(job.last_error));
+    }
 
     const idleForm = document.getElementById("rigIdleForm");
     const activeControls = document.getElementById("rigActiveControls");
@@ -844,9 +904,12 @@
       document.getElementById("kpiRigState").textContent = job.running ? "Senkronize" : "Yayında";
       document.getElementById("kpiRigGpu").textContent = active.gpu_name + " · " + active.datacenter_id;
       document.getElementById("kpiRigRate").textContent = "$" + Number(active.hourly_price_usd).toFixed(3) + " / saat";
-      document.getElementById("kpiRigSave").innerHTML = active.last_snapshot_id
-        ? ('<code class="token-code">' + esc(active.last_snapshot_id.slice(0, 15)) + "</code>")
-        : "Yeni profil";
+      const saveSig = active.last_snapshot_id || "__new__";
+      if (shouldRender("rigSave", saveSig)) {
+        document.getElementById("kpiRigSave").innerHTML = active.last_snapshot_id
+          ? ('<code class="token-code">' + esc(active.last_snapshot_id.slice(0, 15)) + "</code>")
+          : "Yeni profil";
+      }
       document.getElementById("activeEndpointCode").textContent = active.moonlight_endpoint || "Atanıyor...";
       document.getElementById("rigStageCaption").textContent = "Pod " + active.pod_id + " aktif ve Moonlight akışına hazır";
 
@@ -881,22 +944,31 @@
       document.getElementById("kpiRigCost").textContent = "$0.0000";
       document.getElementById("kpiRigRate").textContent = "$0.000 / saat";
       const latestId = data.saves.latest_snapshot_id;
-      document.getElementById("kpiRigSave").innerHTML = latestId
-        ? ('<code class="token-code">' + esc(latestId.slice(0, 15)) + "</code>")
-        : "Temiz profil";
+      if (shouldRender("rigSave", latestId || "__clean__")) {
+        document.getElementById("kpiRigSave").innerHTML = latestId
+          ? ('<code class="token-code">' + esc(latestId.slice(0, 15)) + "</code>")
+          : "Temiz profil";
+      }
       document.getElementById("rigStageCaption").textContent = job.running
         ? "Sunucu kiralanıyor ve yerel kayıtlarınız karşıya aktarılıyor..."
         : "Beklemede · Başlatıldığında 5 aşama otomatik yürütülür";
       document.getElementById("btnStartRigMain").disabled = job.running;
     }
 
-    // Terminal output
+    // Terminal output (only update & auto-scroll when logs change)
     const term = document.getElementById("terminalOutput");
     const meta = document.getElementById("consoleStatusMeta");
     meta.textContent = job.running ? ("Çalışıyor: " + job.name) : "Hazır";
     if (job.logs && job.logs.length > 0) {
-      term.textContent = job.logs.join("\n");
-      term.parentElement.scrollTop = term.parentElement.scrollHeight;
+      const joinedLogs = job.logs.join("\n");
+      if (shouldRender("logs", joinedLogs)) {
+        const pre = term.parentElement;
+        const nearBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 48;
+        term.textContent = joinedLogs;
+        if (nearBottom) {
+          pre.scrollTop = pre.scrollHeight;
+        }
+      }
     }
   }
 
@@ -935,19 +1007,40 @@
 
     document.getElementById("gpuCountLabel").textContent = rows.length + " GPU listeleniyor";
 
+    const busy = Boolean(state.overview && (state.overview.job.running || state.overview.active_session));
+    const gpuSig = JSON.stringify([
+      state.gpuTab,
+      state.gpuSort,
+      q,
+      busy,
+      rows.map(function (g) {
+        return [g.gpu_id, g.display_name, g.vram_gb, g.community_price_usd, g.secure_price_usd, g.price_usd, g.available, g.stock_status || "", g.preferred];
+      })
+    ]);
+    if (!shouldRender("gpuTable", gpuSig)) return;
+
     if (rows.length === 0) {
       tbody.innerHTML = '<tr><td colspan="7" class="panel-meta" style="padding:22px;">Seçili filtreye uyan GPU bulunamadı. "Tüm Katalog" sekmesine geçebilirsiniz.</td></tr>';
       return;
     }
 
-    const busy = state.overview && (state.overview.job.running || state.overview.active_session);
     tbody.innerHTML = rows.map(function (g) {
       const comm = g.community_price_usd != null ? ("$" + g.community_price_usd.toFixed(3)) : "-";
       const sec = g.secure_price_usd != null ? ("$" + g.secure_price_usd.toFixed(3)) : "-";
       const monthly = g.price_usd != null ? ("$" + (g.price_usd * 30).toFixed(2)) : "-";
-      const stockPill = g.available
-        ? '<span class="pill pos">Müsait</span>'
-        : '<span class="pill neg">Stok yok</span>';
+      const stLow = String(g.stock_status || "").toLowerCase();
+      let stockPill;
+      if (stLow === "high") {
+        stockPill = '<span class="pill pos">Yüksek stok</span>';
+      } else if (stLow === "medium") {
+        stockPill = '<span class="pill pos">Orta stok</span>';
+      } else if (stLow === "low") {
+        stockPill = '<span class="pill warn">Az stok</span>';
+      } else if (g.available) {
+        stockPill = '<span class="pill pos">Müsait</span>';
+      } else {
+        stockPill = '<span class="pill neg">Stok yok</span>';
+      }
 
       return (
         "<tr>" +
@@ -1076,7 +1169,12 @@
     const totalSpend = data.history.session_count <= hist.length ? sumDisplayed : data.history.total_estimated_spend_usd;
     document.getElementById("kpiTotalSpend").textContent = "$" + Number(totalSpend).toFixed(4);
 
-    renderSpendCharts(hist);
+    const chartSig = JSON.stringify(hist.slice(0, 10).map(function (h) {
+      return [h.started_at, h.estimated_cost_usd];
+    }));
+    if (shouldRender("charts", chartSig)) {
+      renderSpendCharts(hist);
+    }
 
     const q = state.searchQuery.trim().toLowerCase();
     const filteredSaves = saves.filter(function (s) {
@@ -1085,68 +1183,94 @@
       return s.snapshot_id.toLowerCase().indexOf(q) >= 0 || gamesStr.indexOf(q) >= 0 || (s.note || "").toLowerCase().indexOf(q) >= 0;
     });
 
-    const sBody = document.getElementById("savesTableRows");
-    if (filteredSaves.length === 0) {
-      sBody.innerHTML = '<tr><td colspan="8" class="panel-meta" style="padding:20px;">Kayıt paketi bulunmuyor. İlk oyun oturumunuz kapandığında kayıtlar burada listelenir.</td></tr>';
-    } else {
-      sBody.innerHTML = filteredSaves.map(function (s) {
-        const isLatest = s.snapshot_id === latestId;
-        const games = (s.ludusavi_games && s.ludusavi_games.length) ? s.ludusavi_games.join(", ") : "Steam oturum ve genel profil";
-        const kb = (s.size_bytes / 1024).toFixed(1) + " KB";
-        const integrity = s.steam_cloud_synced
-          ? '<span class="pill pos">Steam + SHA-256</span>'
-          : '<span class="pill">Yerel SHA-256</span>';
+    const savesSig = JSON.stringify([latestId || "", q, filteredSaves.map(function (s) {
+      return [s.snapshot_id, s.created_at, s.file_count, s.size_bytes, s.steam_cloud_synced, s.note || "", s.ludusavi_games || []];
+    })]);
+    if (shouldRender("savesTable", savesSig)) {
+      const sBody = document.getElementById("savesTableRows");
+      if (filteredSaves.length === 0) {
+        sBody.innerHTML = '<tr><td colspan="8" class="panel-meta" style="padding:20px;">Kayıt paketi bulunmuyor. İlk oyun oturumunuz kapandığında kayıtlar burada listelenir.</td></tr>';
+      } else {
+        sBody.innerHTML = filteredSaves.map(function (s) {
+          const isLatest = s.snapshot_id === latestId;
+          const games = (s.ludusavi_games && s.ludusavi_games.length) ? s.ludusavi_games.join(", ") : "Steam oturum ve genel profil";
+          const kb = (s.size_bytes / 1024).toFixed(1) + " KB";
+          const integrity = s.steam_cloud_synced
+            ? '<span class="pill pos">Steam + SHA-256</span>'
+            : '<span class="pill">Yerel SHA-256</span>';
 
-        return (
-          "<tr>" +
-            '<td><code class="token-code">' + esc(s.snapshot_id) + "</code>" + (isLatest ? ' <span class="pill pos" style="margin-left:6px;">Aktif</span>' : "") + "</td>" +
-            '<td class="num">' + esc(new Date(s.created_at).toLocaleString()) + "</td>" +
-            "<td>" + esc(games) + "</td>" +
-            '<td class="n num">' + s.file_count + "</td>" +
-            '<td class="n num">' + kb + "</td>" +
-            "<td>" + integrity + "</td>" +
-            "<td>" + esc(s.note || "-") + "</td>" +
-            '<td class="n">' +
-              (isLatest
-                ? '<span class="panel-meta">Seçili</span>'
-                : '<button type="button" class="btn btn-sm" data-rollback-id="' + esc(s.snapshot_id) + '">Bu Kayda Dön</button>') +
-            "</td>" +
-          "</tr>"
-        );
-      }).join("");
+          return (
+            "<tr>" +
+              '<td><code class="token-code">' + esc(s.snapshot_id) + "</code>" + (isLatest ? ' <span class="pill pos" style="margin-left:6px;">Aktif</span>' : "") + "</td>" +
+              '<td class="num">' + esc(new Date(s.created_at).toLocaleString()) + "</td>" +
+              "<td>" + esc(games) + "</td>" +
+              '<td class="n num">' + s.file_count + "</td>" +
+              '<td class="n num">' + kb + "</td>" +
+              "<td>" + integrity + "</td>" +
+              "<td>" + esc(s.note || "-") + "</td>" +
+              '<td class="n">' +
+                (isLatest
+                  ? '<span class="panel-meta">Seçili</span>'
+                  : '<button type="button" class="btn btn-sm" data-rollback-id="' + esc(s.snapshot_id) + '">Bu Kayda Dön</button>') +
+              "</td>" +
+            "</tr>"
+          );
+        }).join("");
+      }
     }
 
-    const hBody = document.getElementById("historyTableRows");
-    if (hist.length === 0) {
-      hBody.innerHTML = '<tr><td colspan="4" class="panel-meta" style="padding:18px;">Tamamlanmış oturum kaydı yok.</td></tr>';
-    } else {
-      hBody.innerHTML = hist.map(function (h) {
-        return (
-          "<tr>" +
-            "<td><strong>" + esc(h.gpu_name || h.pod_id) + '</strong><span class="cell-sub">' + esc(h.datacenter_id || "EU") + "</span></td>" +
-            '<td class="n num">' + Number(h.duration_minutes).toFixed(1) + " dk</td>" +
-            '<td class="n num">$' + Number(h.estimated_cost_usd || 0).toFixed(4) + "</td>" +
-            '<td><span class="pill">' + esc(h.end_reason || "normal") + "</span></td>" +
-          "</tr>"
-        );
-      }).join("");
+    const histSig = JSON.stringify(hist.map(function (h) {
+      return [h.session_id, h.duration_minutes, h.estimated_cost_usd, h.end_reason || ""];
+    }));
+    if (shouldRender("historyTable", histSig)) {
+      const hBody = document.getElementById("historyTableRows");
+      if (hist.length === 0) {
+        hBody.innerHTML = '<tr><td colspan="4" class="panel-meta" style="padding:18px;">Tamamlanmış oturum kaydı yok.</td></tr>';
+      } else {
+        hBody.innerHTML = hist.map(function (h) {
+          return (
+            "<tr>" +
+              "<td><strong>" + esc(h.gpu_name || h.pod_id) + '</strong><span class="cell-sub">' + esc(h.datacenter_id || "EU") + "</span></td>" +
+              '<td class="n num">' + Number(h.duration_minutes).toFixed(1) + " dk</td>" +
+              '<td class="n num">$' + Number(h.estimated_cost_usd || 0).toFixed(4) + "</td>" +
+              '<td><span class="pill">' + esc(h.end_reason || "normal") + "</span></td>" +
+            "</tr>"
+          );
+        }).join("");
+      }
     }
   }
 
   /* ---------- Global Error Banner ---------- */
   function renderErrorBanner(job) {
+    const errText = (job && job.last_error) ? String(job.last_error) : "";
+    if (!shouldRender("errorBanner", errText)) return;
     const box = document.getElementById("globalErrorBox");
-    if (job && job.last_error) {
+    if (errText) {
       box.style.display = "flex";
-      const needsForce = job.last_error.indexOf("NOT terminated to protect saves") >= 0;
+      const needsForce = errText.indexOf("NOT terminated to protect saves") >= 0;
       box.innerHTML =
-        "<div><strong>İşlem uyarısı:</strong> " + esc(job.last_error) + "</div>" +
-        (needsForce
-          ? '<button type="button" class="btn btn-sm btn-danger" id="btnForceTerminateErr">Yedeksiz Zorla Kapat</button>'
-          : "");
+        '<div style="flex:1; min-width:0;"><strong>İşlem uyarısı:</strong> ' + esc(errText) + "</div>" +
+        '<div style="display:flex; gap:8px; align-items:center; flex:none;">' +
+          (needsForce
+            ? '<button type="button" class="btn btn-sm btn-danger" id="btnForceTerminateErr">Yedeksiz Zorla Kapat</button>'
+            : "") +
+          '<button type="button" class="btn btn-ghost btn-sm" id="btnDismissErr" aria-label="Uyarıyı kapat">Kapat</button>' +
+        "</div>";
       const forceBtn = document.getElementById("btnForceTerminateErr");
       if (forceBtn) {
         forceBtn.addEventListener("click", function () { requestShutdown(true); });
+      }
+      const dismissBtn = document.getElementById("btnDismissErr");
+      if (dismissBtn) {
+        dismissBtn.addEventListener("click", function () {
+          renderCache.errorBanner = "";
+          box.style.display = "none";
+          if (state.overview && state.overview.job) {
+            state.overview.job.last_error = null;
+          }
+          api("/api/system/clear-error", "POST", {}).catch(function () {});
+        });
       }
     } else {
       box.style.display = "none";
@@ -1158,6 +1282,7 @@
     const sel = document.getElementById("globalStreamPreset");
     if (!sel) return;
     const key = String(prefs.width || 1920) + "x" + String(prefs.height || 1080) + "@" + String(prefs.fps || 60);
+    if (sel.value === key) return;
     for (let i = 0; i < sel.options.length; i++) {
       if (sel.options[i].value === key) {
         sel.value = key;
@@ -1181,13 +1306,40 @@
     if (state.gpusLoaded) renderGpuTable();
   }
 
+  function nextPollDelayMs() {
+    if (!state.overview) return 3000;
+    const active = Boolean(state.overview.active_session);
+    const jobBusy = Boolean(state.overview.job && state.overview.job.running);
+    const bootBusy = Boolean(state.overview.bootstrap && state.overview.bootstrap.running);
+    return (active || jobBusy || bootBusy) ? 2500 : 8000;
+  }
+
+  function scheduleNextPoll() {
+    if (pollTimerId) {
+      clearTimeout(pollTimerId);
+      pollTimerId = null;
+    }
+    pollTimerId = setTimeout(function () {
+      if (document.hidden) {
+        scheduleNextPoll();
+        return;
+      }
+      refreshOverview(false);
+    }, nextPollDelayMs());
+  }
+
   async function refreshOverview(reconcile) {
+    if (overviewInFlight) return;
+    overviewInFlight = true;
     try {
       const data = await api("/api/overview" + (reconcile ? "?refresh=1" : ""));
       state.overview = data;
       renderAll();
     } catch (err) {
       console.error("Overview refresh error:", err);
+    } finally {
+      overviewInFlight = false;
+      scheduleNextPoll();
     }
   }
 
@@ -1777,6 +1929,10 @@
     setRoute(initialHash, false);
   }
   refreshOverview(true);
-  setInterval(function () { refreshOverview(false); }, 3000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) {
+      refreshOverview(false);
+    }
+  });
   setInterval(updateLiveTickers, 1000);
 })();

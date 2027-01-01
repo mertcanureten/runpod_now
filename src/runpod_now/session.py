@@ -28,10 +28,14 @@ from typing import Callable
 
 from runpod_now.bootstrap import ensure_ssh_keypair
 from runpod_now.config import AppConfig
-from runpod_now.models import GpuOffer, PodInfo, SessionRecord, StorageMode, SyncManifest
+from runpod_now.models import CloudType, GpuOffer, PodInfo, SessionRecord, StorageMode, SyncManifest
 from runpod_now.moonlight import launch_moonlight
 from runpod_now.providers.base import CloudGpuProvider, PodLaunchSpec
-from runpod_now.providers.runpod import RunPodProvider, select_best_gpu_from_offers
+from runpod_now.providers.runpod import (
+    RunPodProvider,
+    rank_eligible_gpus_from_offers,
+    select_best_gpu_from_offers,
+)
 from runpod_now.state import StateStore
 from runpod_now.sync.transport import ParamikoTransport, RemoteTransport
 from runpod_now.sync.vault import SaveVault
@@ -211,6 +215,7 @@ class SessionManager:
         offer: GpuOffer,
         explicit_datacenter: str | None,
         net_vol_id: str | None,
+        cloud_type: CloudType | None = None,
         sunshine_user: str | None = None,
         sunshine_pass: str | None = None,
     ) -> PodInfo:
@@ -222,16 +227,17 @@ class SessionManager:
         else:
             candidates = [None]
 
+        target_cloud = cloud_type or self.config.provider.cloud_type
         env = self._build_env(sunshine_user=sunshine_user, sunshine_pass=sunshine_pass)
         last_exc: Exception | None = None
         for dc in candidates:
             label = dc or "auto"
-            self.log(f"Deploying ephemeral pod {pod_name} on {offer.display_name} ({label})...")
+            self.log(f"Deploying ephemeral pod {pod_name} on {offer.display_name} ({target_cloud.value} / {label})...")
             spec = PodLaunchSpec(
                 name=pod_name,
                 gpu_id=offer.gpu_id,
                 docker_image=self.config.provider.docker_image,
-                cloud_type=self.config.provider.cloud_type,
+                cloud_type=target_cloud,
                 container_disk_gb=self.config.storage.container_disk_gb,
                 ephemeral_volume_gb=self.config.storage.ephemeral_volume_gb,
                 network_volume_id=net_vol_id,
@@ -389,31 +395,82 @@ class SessionManager:
             self.validate_preflight()
 
             provider = self.provider
-            if isinstance(provider, RunPodProvider):
-                offer = provider.select_best_gpu(
+            primary_cloud = self.config.provider.cloud_type
+            alt_cloud = CloudType.SECURE if primary_cloud == CloudType.COMMUNITY else CloudType.COMMUNITY
+            gpu_candidates: list[tuple[GpuOffer, CloudType]] = []
+
+            if gpu_override:
+                offers = provider.list_gpu_offers(primary_cloud)
+                if not offers:
+                    raise RuntimeError("No GPU offers available from provider")
+                chosen = select_best_gpu_from_offers(
+                    offers,
                     preferences=self.config.provider.gpu_preferences,
                     max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
                     min_vram_gb=self.config.provider.min_vram_gb,
-                    cloud_type=self.config.provider.cloud_type,
+                    cloud_type=primary_cloud,
                     gpu_override=gpu_override,
                 )
+                gpu_candidates.append((chosen, primary_cloud))
             else:
-                offers = provider.list_gpu_offers(self.config.provider.cloud_type)
-                if not offers:
+                primary_offers = provider.list_gpu_offers(primary_cloud)
+                if not primary_offers and not isinstance(provider, RunPodProvider):
                     raise RuntimeError("No GPU offers available from provider")
-                try:
-                    offer = select_best_gpu_from_offers(
-                        offers,
+                primary_ranked = rank_eligible_gpus_from_offers(
+                    primary_offers,
+                    preferences=self.config.provider.gpu_preferences,
+                    max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
+                    min_vram_gb=self.config.provider.min_vram_gb,
+                    cloud_type=primary_cloud,
+                )
+                gpu_candidates.extend((o, primary_cloud) for o in primary_ranked)
+
+                if isinstance(provider, RunPodProvider):
+                    try:
+                        alt_offers = provider.list_gpu_offers(alt_cloud)
+                    except Exception:
+                        alt_offers = []
+                    if not primary_offers and not alt_offers:
+                        raise RuntimeError("No GPU offers available from provider")
+                    alt_ranked = rank_eligible_gpus_from_offers(
+                        alt_offers,
                         preferences=self.config.provider.gpu_preferences,
                         max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
                         min_vram_gb=self.config.provider.min_vram_gb,
-                        cloud_type=self.config.provider.cloud_type,
-                        gpu_override=gpu_override,
+                        cloud_type=alt_cloud,
                     )
-                except (RuntimeError, ValueError):
-                    if gpu_override:
-                        raise
-                    offer = offers[0]
+                    gpu_candidates.extend((o, alt_cloud) for o in alt_ranked)
+
+                    if not gpu_candidates:
+                        in_stock_alternatives: list[tuple[float, GpuOffer, CloudType]] = []
+                        for c_type, c_offers in ((primary_cloud, primary_offers), (alt_cloud, alt_offers)):
+                            for o in c_offers:
+                                p = o.price_for(c_type)
+                                if o.available and p is not None and p > 0 and o.vram_gb >= self.config.provider.min_vram_gb:
+                                    in_stock_alternatives.append((p, o, c_type))
+                        in_stock_alternatives.sort(key=lambda item: item[0])
+                        top_alts = in_stock_alternatives[:3]
+                        if top_alts:
+                            alt_summary = ", ".join(
+                                f"{o.display_name} ({o.vram_gb} GB, ${p:.2f}/saat · {ct.value})"
+                                for p, o, ct in top_alts
+                            )
+                            raise RuntimeError(
+                                f"Şu an ${self.config.provider.max_hourly_price_usd:.2f}/saat tavanında "
+                                f"(min {self.config.provider.min_vram_gb} GB VRAM) stokta GPU bulunamadı. "
+                                f"Anlık stoktaki en uygun seçenekler: {alt_summary}. "
+                                "Ayarlar'dan tavan ücreti artırabilir veya GPU Marketi'nden anlık stokları görebilirsiniz."
+                            )
+                        raise RuntimeError(
+                            f"Şu an ${self.config.provider.max_hourly_price_usd:.2f}/saat tavanında "
+                            f"(min {self.config.provider.min_vram_gb} GB VRAM) stokta GPU bulunamadı. "
+                            "Lütfen birkaç dakika sonra tekrar deneyin veya GPU Marketi'ni kontrol edin."
+                        )
+                elif not gpu_candidates:
+                    # Non-RunPod provider test fakes with a single offer lacking price/vram filters
+                    gpu_candidates.append((primary_offers[0], primary_cloud))
+
+            gpu_candidates = gpu_candidates[:6]
 
             session_id = uuid.uuid4().hex[:10]
             pod_name = f"runpod-now-{session_id}"
@@ -425,16 +482,41 @@ class SessionManager:
                 else None
             )
 
-            pod = self._deploy_with_datacenter_fallback(
-                pod_name=pod_name,
-                offer=offer,
-                explicit_datacenter=datacenter,
-                net_vol_id=net_vol_id,
-                sunshine_user=sunshine_user,
-                sunshine_pass=sunshine_pass,
-            )
+            pod: PodInfo | None = None
+            offer: GpuOffer | None = None
+            chosen_cloud: CloudType = primary_cloud
+            tried_labels: list[str] = []
+            last_deploy_err: Exception | None = None
+            for cand_offer, cand_cloud in gpu_candidates:
+                tried_labels.append(f"{cand_offer.display_name} ({cand_cloud.value})")
+                try:
+                    pod = self._deploy_with_datacenter_fallback(
+                        pod_name=pod_name,
+                        offer=cand_offer,
+                        explicit_datacenter=datacenter,
+                        net_vol_id=net_vol_id,
+                        cloud_type=cand_cloud,
+                        sunshine_user=sunshine_user,
+                        sunshine_pass=sunshine_pass,
+                    )
+                    offer = cand_offer
+                    chosen_cloud = cand_cloud
+                    break
+                except Exception as exc:
+                    last_deploy_err = exc
+                    self.log(
+                        f"GPU {cand_offer.display_name} ({cand_cloud.value}) başlatılamadı; "
+                        "sıradaki stoktaki GPU deneniyor..."
+                    )
+                    continue
+
+            if pod is None or offer is None:
+                raise RuntimeError(
+                    f"Hiçbir GPU/bölgede pod başlatılamadı (denenen: {', '.join(tried_labels)}): {last_deploy_err}"
+                ) from last_deploy_err
+
             if not pod.hourly_price_usd:
-                pod.hourly_price_usd = offer.price_for(self.config.provider.cloud_type) or 0.0
+                pod.hourly_price_usd = offer.price_for(chosen_cloud) or 0.0
             if not pod.gpu_name:
                 pod.gpu_name = offer.display_name
 
@@ -453,7 +535,7 @@ class SessionManager:
                 self.log(f"Pod {pod.pod_id} ağ ve SSH portlarının açılması bekleniyor...")
                 pod = self._wait_for_pod_network(pod.pod_id, timeout_sec=self.config.ssh.ready_timeout_sec)
                 if not pod.hourly_price_usd:
-                    pod.hourly_price_usd = offer.price_for(self.config.provider.cloud_type) or 0.0
+                    pod.hourly_price_usd = offer.price_for(chosen_cloud) or 0.0
                 if not pod.gpu_name:
                     pod.gpu_name = offer.display_name
                 session.pod = pod

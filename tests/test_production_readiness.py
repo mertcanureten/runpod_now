@@ -354,3 +354,238 @@ def test_cli_version_and_doctor(tmp_path: Path) -> None:
     d_res = runner.invoke(cli_app, ["doctor", "--config", str(cfg_path), "--no-online"])
     assert d_res.exit_code == 0
     assert "runpod_now Sistem Denetimi" in d_res.output
+
+
+def test_runpod_live_stock_parsing_and_support_public_ip() -> None:
+    captured_deploy: dict[str, object] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        q = body["query"]
+        if "DeployPod" in q:
+            captured_deploy.update(body["variables"]["input"])
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_pub_1",
+                            "name": "runpod-now-pub",
+                            "desiredStatus": "RUNNING",
+                            "costPerHr": 0.39,
+                            "machine": {"gpuDisplayName": "NVIDIA GeForce RTX 5080", "dataCenterId": "EU-RO-1"},
+                            "runtime": {"ports": []},
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "gpuTypes": [
+                        {
+                            "id": "NVIDIA RTX 4000 Ada Generation",
+                            "displayName": "RTX 4000 Ada",
+                            "memoryInGb": 20,
+                            "communityPrice": 0.20,
+                            "securePrice": 0.28,
+                            "communityCloud": True,
+                            "secureCloud": True,
+                            "commLowest": {"uninterruptablePrice": None, "stockStatus": None},
+                            "secLowest": {"uninterruptablePrice": None, "stockStatus": None},
+                        },
+                        {
+                            "id": "NVIDIA GeForce RTX 5080",
+                            "displayName": "RTX 5080",
+                            "memoryInGb": 16,
+                            "communityPrice": 0.39,
+                            "securePrice": 0.59,
+                            "communityCloud": True,
+                            "secureCloud": True,
+                            "commLowest": {"uninterruptablePrice": 0.37, "stockStatus": "Low"},
+                            "secLowest": {"uninterruptablePrice": None, "stockStatus": None},
+                        },
+                    ]
+                }
+            },
+        )
+
+    provider = RunPodProvider("rpa_live_test", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    offers = provider.list_gpu_offers(CloudType.COMMUNITY)
+    by_id = {o.gpu_id: o for o in offers}
+    # Static flag is True, but live lowestPrice.stockStatus is None -> out of stock
+    assert by_id["NVIDIA RTX 4000 Ada Generation"].available is False
+    assert by_id["NVIDIA RTX 4000 Ada Generation"].stock_status is None
+    # Live stock present -> available with live uninterruptablePrice
+    assert by_id["NVIDIA GeForce RTX 5080"].available is True
+    assert by_id["NVIDIA GeForce RTX 5080"].stock_status == "Low"
+    assert by_id["NVIDIA GeForce RTX 5080"].community_price_usd == 0.37
+
+    provider.create_pod(
+        PodLaunchSpec(
+            name="runpod-now-pub",
+            gpu_id="NVIDIA GeForce RTX 5080",
+            docker_image="ghcr.io/mertcanureten/runpod-now:latest",
+        )
+    )
+    assert captured_deploy["supportPublicIp"] is True
+
+
+def test_session_multi_gpu_and_cross_cloud_fallback_and_helpful_error(tmp_path: Path) -> None:
+    pub = tmp_path / "id_ed25519.pub"
+    pub.write_text("ssh-ed25519 AAAATest", encoding="utf-8")
+
+    cfg = AppConfig()
+    cfg.provider.api_key = "rpa_fb_test"
+    cfg.provider.docker_image = "ghcr.io/mertcanureten/runpod-now:latest"
+    cfg.provider.cloud_type = CloudType.COMMUNITY
+    cfg.provider.max_hourly_price_usd = 0.55
+    cfg.provider.min_vram_gb = 16
+    cfg.provider.allowed_datacenters = ["EU-RO-1"]
+    cfg.provider.gpu_preferences = ["GPU One", "GPU Two"]
+    cfg.ssh.public_key_path = str(pub)
+
+    tried: list[tuple[str, str]] = []
+
+    class FallbackRunPod(RunPodProvider):
+        def __init__(self) -> None:
+            super().__init__("rpa_fb_test")
+            self.fail_first = True
+
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY) -> list[GpuOffer]:
+            if cloud_type == CloudType.COMMUNITY:
+                return [
+                    GpuOffer(
+                        gpu_id="gpu-1",
+                        display_name="GPU One",
+                        vram_gb=24,
+                        community_price_usd=0.35,
+                        available=True,
+                        stock_status="High",
+                    ),
+                ]
+            return [
+                GpuOffer(
+                    gpu_id="gpu-2",
+                    display_name="GPU Two",
+                    vram_gb=24,
+                    secure_price_usd=0.49,
+                    available=True,
+                    stock_status="Low",
+                ),
+            ]
+
+        def create_pod(self, spec: PodLaunchSpec) -> PodInfo:
+            tried.append((spec.gpu_id, spec.cloud_type.value))
+            if spec.gpu_id == "gpu-1" and self.fail_first:
+                raise RunPodApiError("There are no longer any instances available")
+            return PodInfo(
+                pod_id="pod_sec_2",
+                name=spec.name,
+                status="RUNNING",
+                gpu_name="GPU Two",
+                hourly_price_usd=0.49,
+                datacenter_id=spec.datacenter_id or "EU-RO-1",
+                public_ip="203.0.113.55",
+                ssh_port=22055,
+            )
+
+        def get_pod(self, pod_id: str) -> PodInfo | None:
+            return PodInfo(
+                pod_id=pod_id,
+                name="runpod-now-fb",
+                status="RUNNING",
+                gpu_name="GPU Two",
+                hourly_price_usd=0.49,
+                public_ip="203.0.113.55",
+                ssh_port=22055,
+            )
+
+    class NoopTransport:
+        def wait_ready(self, timeout_sec: int = 300) -> None:
+            return None
+
+        def run(self, command: str, timeout_sec: int = 180):
+            from runpod_now.sync.transport import CommandResult
+
+            return CommandResult(0, "", "")
+
+        def upload_file(self, local_path: Path, remote_path: str) -> None:
+            return None
+
+        def download_file(self, remote_path: str, local_path: Path) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    mgr = SessionManager(
+        cfg,
+        provider=FallbackRunPod(),
+        state_store=StateStore(tmp_path / "state.json"),
+        vault=SaveVault(tmp_path / "vault"),
+        transport_factory=lambda _p, _c: NoopTransport(),
+        sleep_fn=lambda _: None,
+        moonlight_launcher=lambda host, _ml: (True, host),
+    )
+    res = mgr.up(auto_launch_moonlight=False)
+    assert res.session.pod.pod_id == "pod_sec_2"
+    assert ("gpu-1", "COMMUNITY") in tried
+    assert ("gpu-2", "SECURE") in tried
+
+    # When budget is below every in-stock GPU, error lists cheapest live alternatives in Turkish
+    class ExpensiveOnlyRunPod(RunPodProvider):
+        def __init__(self) -> None:
+            super().__init__("rpa_exp_test")
+
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY) -> list[GpuOffer]:
+            if cloud_type == CloudType.SECURE:
+                return [
+                    GpuOffer(
+                        gpu_id="a40",
+                        display_name="NVIDIA A40",
+                        vram_gb=48,
+                        secure_price_usd=0.59,
+                        available=True,
+                        stock_status="Low",
+                    )
+                ]
+            return []
+
+    cfg_low = AppConfig()
+    cfg_low.provider.api_key = "rpa_exp_test"
+    cfg_low.provider.docker_image = "ghcr.io/mertcanureten/runpod-now:latest"
+    cfg_low.provider.max_hourly_price_usd = 0.40
+    cfg_low.ssh.public_key_path = str(pub)
+    mgr_exp = SessionManager(
+        cfg_low,
+        provider=ExpensiveOnlyRunPod(),
+        state_store=StateStore(tmp_path / "state2.json"),
+        vault=SaveVault(tmp_path / "vault2"),
+    )
+    with pytest.raises(RuntimeError, match=r"NVIDIA A40.*\$0\.59/saat · SECURE"):
+        mgr_exp.up(auto_launch_moonlight=False)
+
+
+def test_clear_error_endpoint(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.yaml"
+    save_config(AppConfig(), cfg_path)
+    controller = DashboardController(
+        config_path=cfg_path,
+        state_store=StateStore(tmp_path / "state.json"),
+        library_store=GameLibraryStore(tmp_path / "library.json"),
+        enable_auto_checkpoint_loop=False,
+        enable_auto_bootstrap=False,
+    )
+    try:
+        controller._last_error = "Temporary failure"
+        controller._pipeline_stage = "error"
+        status, _ct, body = dispatch_http_request(controller, "POST", "/api/system/clear-error", b"{}")
+        assert status == 200
+        assert json.loads(body.decode("utf-8"))["ok"] is True
+        ov = controller.get_overview(reconcile_remote=False)
+        assert ov["job"]["last_error"] is None
+        assert ov["job"]["stage"] == "idle"
+    finally:
+        controller.stop()

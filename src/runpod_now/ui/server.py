@@ -533,6 +533,7 @@ class DashboardController:
                     "community_price_usd": o.community_price_usd,
                     "secure_price_usd": o.secure_price_usd,
                     "available": o.available,
+                    "stock_status": o.stock_status,
                     "within_budget": within_budget,
                     "preferred": o.display_name.lower() in pref_set or o.gpu_id.lower() in pref_set,
                 }
@@ -722,6 +723,12 @@ class DashboardController:
         )
         return {"ok": True, **result}
 
+    def clear_error(self) -> None:
+        with self._lock:
+            self._last_error = None
+            if not self._job_running and self._pipeline_stage == "error":
+                self._pipeline_stage = "idle"
+
     def rollback_save(self, snapshot_id: str) -> dict[str, Any]:
         cfg = self.load_cfg()
         vault = SaveVault(cfg.saves.resolve_vault_dir(), max_snapshots=cfg.saves.max_snapshots)
@@ -879,6 +886,9 @@ def dispatch_http_request(
             if path == "/api/system/verify":
                 res = controller.verify_provider(api_key_override=payload.get("api_key"))
                 return json_resp(HTTPStatus.OK, res)
+            if path == "/api/system/clear-error":
+                controller.clear_error()
+                return json_resp(HTTPStatus.OK, {"ok": True})
             return json_resp(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
 
         return json_resp(HTTPStatus.METHOD_NOT_ALLOWED, {"error": f"Unsupported method: {method}"})

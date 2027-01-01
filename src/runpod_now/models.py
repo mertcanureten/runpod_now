@@ -28,6 +28,7 @@ class GpuOffer(BaseModel):
     community_price_usd: float | None = None
     secure_price_usd: float | None = None
     available: bool = True
+    stock_status: str | None = None
     datacenter_id: str | None = None
 
     def price_for(self, cloud_type: CloudType) -> float | None:

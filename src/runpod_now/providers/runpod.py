@@ -21,6 +21,14 @@ query GpuTypes {
     securePrice
     communityCloud
     secureCloud
+    commLowest: lowestPrice(input: { gpuCount: 1, secureCloud: false, supportPublicIp: true }) {
+      uninterruptablePrice
+      stockStatus
+    }
+    secLowest: lowestPrice(input: { gpuCount: 1, secureCloud: true, supportPublicIp: true }) {
+      uninterruptablePrice
+      stockStatus
+    }
   }
 }
 """
@@ -119,6 +127,47 @@ class RunPodApiError(RuntimeError):
     """Raised when RunPod GraphQL API returns an error."""
 
 
+STOCK_PRIORITY = {
+    "high": 0,
+    "medium": 1,
+    "low": 2,
+}
+
+
+def rank_eligible_gpus_from_offers(
+    offers: list[GpuOffer],
+    *,
+    preferences: list[str],
+    max_hourly_price_usd: float,
+    min_vram_gb: int,
+    cloud_type: CloudType = CloudType.COMMUNITY,
+) -> list[GpuOffer]:
+    """Return available GPUs matching price and VRAM constraints, ordered by preference, stock, and price."""
+    eligible: list[GpuOffer] = []
+    for offer in offers:
+        price = offer.price_for(cloud_type)
+        if not offer.available or price is None or price <= 0:
+            continue
+        if offer.vram_gb < min_vram_gb:
+            continue
+        if price > max_hourly_price_usd:
+            continue
+        eligible.append(offer)
+
+    pref_order = {name.lower(): idx for idx, name in enumerate(preferences)}
+
+    def rank_key(o: GpuOffer) -> tuple[int, int, float]:
+        p_idx = pref_order.get(
+            o.display_name.lower(),
+            pref_order.get(o.gpu_id.lower(), len(pref_order)),
+        )
+        stock_rank = STOCK_PRIORITY.get((o.stock_status or "").strip().lower(), 3)
+        return (p_idx, stock_rank, o.price_for(cloud_type) or 999.0)
+
+    eligible.sort(key=rank_key)
+    return eligible
+
+
 def select_best_gpu_from_offers(
     offers: list[GpuOffer],
     *,
@@ -139,32 +188,19 @@ def select_best_gpu_from_offers(
                 return offer
         raise ValueError(f"Requested GPU not found in RunPod catalog: {gpu_override}")
 
-    eligible: list[GpuOffer] = []
-    for offer in offers:
-        price = offer.price_for(cloud_type)
-        if not offer.available or price is None or price <= 0:
-            continue
-        if offer.vram_gb < min_vram_gb:
-            continue
-        if price > max_hourly_price_usd:
-            continue
-        eligible.append(offer)
+    eligible = rank_eligible_gpus_from_offers(
+        offers,
+        preferences=preferences,
+        max_hourly_price_usd=max_hourly_price_usd,
+        min_vram_gb=min_vram_gb,
+        cloud_type=cloud_type,
+    )
 
     if not eligible:
         raise RuntimeError(
             f"No available {cloud_type.value} GPUs found with VRAM >= {min_vram_gb}GB and price <= ${max_hourly_price_usd:.2f}/hr"
         )
 
-    pref_order = {name.lower(): idx for idx, name in enumerate(preferences)}
-
-    def rank_key(o: GpuOffer) -> tuple[int, float]:
-        p_idx = pref_order.get(
-            o.display_name.lower(),
-            pref_order.get(o.gpu_id.lower(), len(pref_order)),
-        )
-        return (p_idx, o.price_for(cloud_type) or 999.0)
-
-    eligible.sort(key=rank_key)
     return eligible[0]
 
 
@@ -255,21 +291,44 @@ class RunPodProvider:
         data = self._graphql(QUERY_GPU_TYPES)
         offers: list[GpuOffer] = []
         for item in data.get("gpuTypes") or []:
-            is_avail = bool(item.get("communityCloud")) if cloud_type == CloudType.COMMUNITY else bool(
-                item.get("secureCloud")
-            )
+            has_live_stock = "commLowest" in item or "secLowest" in item
+            if has_live_stock:
+                comm_lp = item.get("commLowest") or {}
+                sec_lp = item.get("secLowest") or {}
+                active_lp = comm_lp if cloud_type == CloudType.COMMUNITY else sec_lp
+                raw_stock = active_lp.get("stockStatus")
+                stock_status = str(raw_stock) if raw_stock else None
+                is_avail = bool(stock_status)
+
+                comm_raw = (
+                    comm_lp["uninterruptablePrice"]
+                    if comm_lp.get("uninterruptablePrice") is not None
+                    else item.get("communityPrice")
+                )
+                sec_raw = (
+                    sec_lp["uninterruptablePrice"]
+                    if sec_lp.get("uninterruptablePrice") is not None
+                    else item.get("securePrice")
+                )
+            else:
+                stock_status = None
+                is_avail = (
+                    bool(item.get("communityCloud"))
+                    if cloud_type == CloudType.COMMUNITY
+                    else bool(item.get("secureCloud"))
+                )
+                comm_raw = item.get("communityPrice")
+                sec_raw = item.get("securePrice")
+
             offers.append(
                 GpuOffer(
                     gpu_id=str(item["id"]),
                     display_name=str(item.get("displayName") or item["id"]),
                     vram_gb=int(item.get("memoryInGb") or 0),
-                    community_price_usd=(
-                        float(item["communityPrice"]) if item.get("communityPrice") is not None else None
-                    ),
-                    secure_price_usd=(
-                        float(item["securePrice"]) if item.get("securePrice") is not None else None
-                    ),
+                    community_price_usd=float(comm_raw) if comm_raw is not None else None,
+                    secure_price_usd=float(sec_raw) if sec_raw is not None else None,
                     available=is_avail,
+                    stock_status=stock_status,
                 )
             )
         return offers
@@ -320,6 +379,7 @@ class RunPodProvider:
             "imageName": spec.docker_image,
             "ports": spec.ports,
             "volumeMountPath": "/workspace",
+            "supportPublicIp": True,
             "env": env_list,
         }
         if spec.datacenter_id:
