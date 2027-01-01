@@ -1,79 +1,106 @@
-# `runpod_now` — Kişisel Bulut Oyun Sistemi (macOS & Windows)
+# `runpod_now` — Personal Cloud Gaming System (macOS & Windows)
 
-RunPod üzerinde kiralanan **geçici (ephemeral) GPU pod**'larda Steam/Proton oyunlarını çalıştıran, görüntüyü **Moonlight** üzerinden düşük gecikmeyle yerel bilgisayara aktaran ve oyun kayıtlarını (**Steam Cloud** + **yerel bilgisayar kasası / Ludusavi**) SHA-256 doğrulamasıyla yedekleyip her açılışta kaldığı yerden devam ettiren çapraz platform orkestratör.
-
-## Temel Özellikler
-
-- **\$0/ay Depolama Maliyeti (Ephemeral Disk):** Oyunlar oturum açıldığında yüksek hızlı veri merkezi bağlantısıyla (1–10 Gbps) geçici NVMe diske (`/workspace`) indirilir; oturum kapandığında pod tamamen silinerek faturalama anında durdurulur.
-- **Kaldığı Yerden Devam (Çift Katmanlı Save & Eşleştirme Koruması):**
-  - Kapanışta Steam temizce kapatılır (`steam -shutdown`) ve **Steam Cloud** senkronizasyonunun tamamlanması beklenir.
-  - Steam Cloud desteklemeyen veya Steam dışı oyunlar ile Proton prefix kayıtları **Ludusavi** ile paketlenip saf Python **SFTP** üzerinden yerel bilgisayarınıza çekilir ve **SHA-256** ile doğrulanır.
-  - **Otomatik Sunshine Web Girişi & Kalıcı Moonlight PIN Eşleştirmesi:** Her oturumda benzersiz bir Sunshine Web Paneli şifresi üretilip arayüzde ve CLI'da gösterilir. İlk PIN eşleştirmesi tamamlandıktan sonra `sunshine_state.json` ve `credentials/` sertifikaları da yerel kasada saklanır ve sonraki geçici pod'lara otomatik geri yüklenir.
-  - Yedekleme veya SHA-256 doğrulaması başarısız olursa pod **bilerek kapatılmaz** (veri kaybı koruması).
-  - Son 10 oturumun versiyonlu yedeği tutulur (`runpod-now saves rollback <id>`).
-- **Tam Çapraz Platform (macOS & Windows):** Harici `rsync` veya WSL gerektirmez; saf Python (`paramiko` SFTP) ile macOS ve Windows 10/11 üzerinde birebir aynı şekilde çalışır.
-- **GeForce Now Tarzı Görsel Başlatıcı (`runpod-now ui`):**
-  - **Oyun Kütüphanesi:** Steam kapak görselleri (ve çevrimdışı vektörel kapak yedeği), Ludusavi kayıt eşleşmesi (`Yerel kayıt hazır` rozeti), oyun sabitleme/ekleme/düzenleme/silme ve tek tıkla **"Oyna"** akışı.
-  - **5 Aşamalı Canlı Rig Yaşam Döngüsü:** `GPU Seçimi -> Ephemeral Pod -> SSH Tüneli -> Save Senkronu -> Moonlight Yayını` adımlarını ve anlık süre/maliyet sayacını canlı izleme.
-  - **GPU Marketi, Save Kasası ve Harcama Analizi:** Oturum başına ve kümülatif bulut harcama SVG grafikleri, SHA-256 doğrulamalı tek tıkla eski kayda dönüş (`Rollback`) ve açık unutulmuş pod denetimi (aktif oturum korunur).
-  - **Güvenli Yerel Kontrol Sunucusu:** Sadece `127.0.0.1` üzerinde çalışır; `Host` (DNS rebinding), `Origin` (CSRF) ve `Content-Type: application/json` doğrulamaları uygular. RunPod API anahtarı URL sorgu parametresi yerine `Authorization: Bearer` başlığıyla gönderilir ve hata mesajlarından temizlenir.
-  - **Klavye ve Erişilebilirlik:** `/` veya `Cmd/Ctrl+K` ile anlık arama, tam klavye navigasyonu, yüksek kontrastlı True-Black Flat tasarım sistemi ([DESIGN.md](DESIGN.md)).
-- **Opsiyonel Tailscale 1:1 UDP Desteği:** RunPod dinamik NAT port eşlemelerinin yanı sıra `tailscale_auth_key` tanımlandığında konteyner otomatik Tailscale ağına katılır ve doğrudan `100.x.y.z` üzerinden sıfır port kaymasıyla 1:1 UDP akışı sağlar.
-- **Maliyet Güvenliği (Watchdog & Ön Kontrol):** SSH anahtarı veya Docker imajı eksikse pod açıp para harcamadan önce durdurur; kurulum ortasında hata olursa yarım kalan pod'u otomatik siler; Moonlight bağlantısı kopup boşta kalındığında (varsayılan 15 dk) sunucu içi watchdog yedeği alıp pod'u kendi kendine kapatır.
+A cross-platform orchestrator that runs Steam/Proton games on **ephemeral RunPod GPU pods**, streams low-latency video to your local machine via **Moonlight**, and backs up game saves (**Steam Cloud** + **local vault / Ludusavi**) with SHA-256 verification so every new session picks up right where you left off.
 
 ---
 
-## Sıfır Ek Kurulum (Bağımsız Masaüstü Uygulaması & Installer)
+## Key Features
 
-`runpod_now` son kullanıcıdan **hiçbir harici araç kurulumu beklemez**:
-- **Gömülü Moonlight:** Resmi Moonlight yayın motoru kurulum paketinin (`vendor/`) içine doğrudan gömülür (veya geliştirici modunda ilk açılışta uygulama içine otomatik indirilir — macOS'ta `sudo` istemez, Windows'ta UAC istemez).
-- **Gömülü SSH Anahtarı:** `ssh-keygen` komutuna ihtiyaç duymadan saf Python ile uygulama içi `Ed25519` anahtar çiftini ilk açılışta otomatik üretir.
-- **Yerleşik Uygulama İkonları:** macOS (`.icns`) ve Windows (`.ico`) simgeleri harici görsel araç gerektirmeden saf Python ile üretilir.
-- **Uygulama İçi Hızlı Başlangıç:** Kullanıcı yalnızca uygulamayı açıp ilk ekrandan RunPod API anahtarını ve Docker imajını kaydeder ve doğrudan hesap bağlantısını doğrular.
+- **\$0/mo Storage Cost (Ephemeral Disk):** Games download at datacenter speeds (1–10 Gbps) onto an ephemeral NVMe disk (`/workspace`) when a session starts. When the session ends, the pod is terminated completely and billing stops immediately.
+- **Pick Up Where You Left Off (Dual-Layer Save & Pairing Persistence):**
+  - On shutdown, Steam exits cleanly (`steam -shutdown`) and waits for **Steam Cloud** sync to finish.
+  - Non-Steam-Cloud games, custom paths, and Proton prefix saves are backed up via **Ludusavi**, transferred over pure-Python **SFTP**, and verified with **SHA-256**.
+  - **Per-Session Sunshine Credentials & Persistent Moonlight Pairing:** Each session generates a unique Sunshine Web UI password (displayed in the UI and CLI). After your first PIN pairing, `sunshine_state.json` and `credentials/` certificates are stored in your local vault and restored automatically onto subsequent ephemeral pods.
+  - If backup or SHA-256 verification fails, the pod is **intentionally kept alive** to prevent data loss.
+  - Keeps up to 10 versioned local snapshots with one-click rollback (`runpod-now saves rollback <id>`).
+- **Truly Cross-Platform (macOS & Windows):** Requires no external `rsync` or WSL; pure Python (`paramiko` SFTP) runs identically on macOS and Windows 10/11.
+- **GeForce NOW-Style Native Desktop App (`runpod-now ui`):**
+  - **Game Library:** Steam cover art with deterministic offline geometric SVG fallbacks, Ludusavi save matching, pinning/add/edit/delete, and one-click **Play** launch.
+  - **5-Stage Live Rig Lifecycle:** Real-time visibility across `GPU Selection -> Ephemeral Pod -> SSH Tunnel -> Save Sync -> Moonlight Stream` with live duration and estimated USD cost counters.
+  - **GPU Market, Save Vault & Spend Analytics:** Per-session and cumulative spend SVG charts, SHA-256-verified rollback controls, and orphan pod auditing (active sessions are protected).
+  - **Hardened Local Control Server:** Strictly bound to `127.0.0.1` with `Host` (DNS rebinding), `Origin` (CSRF), and `Content-Type: application/json` enforcement. RunPod API keys are sent via `Authorization: Bearer` headers and scrubbed from error messages.
+  - **Keyboard & Accessibility:** Instant search via `/` or `Cmd/Ctrl+K`, accessible custom select menus, full keyboard navigation, and a high-contrast True-Black Flat design system ([DESIGN.md](DESIGN.md)).
+- **Optional Tailscale 1:1 UDP:** When `tailscale_auth_key` is configured, the container joins your Tailscale mesh network and streams directly over `100.x.y.z` with zero NAT port remapping.
+- **Cost Safety (Watchdog & Pre-Flight Checks):** Validates prerequisites before launching billed pods, automatically terminates half-booted pods on startup failures, and runs an in-container watchdog that backs up saves and self-terminates idle pods (default: 15 min).
 
-### Tek Dosya Kurulum Paketi Üretme (`.dmg` / `Setup.exe`)
+---
 
-Python, arayüz, ikon ve Moonlight'ı tek bir bağımsız masaüstü kurulum paketinde birleştirmek için:
+## Zero External Setup (Standalone Desktop App & Installer)
+
+End users do **not** need Docker, Python, Homebrew, or a separate Moonlight installation on their computer:
+
+- **Prebuilt Public Cloud Image:** Uses `ghcr.io/mertcanureten/runpod-now:latest` by default — RunPod pulls the streaming container directly in the cloud.
+- **Embedded Moonlight:** The official Moonlight streaming client is bundled inside the installer (`vendor/`), or automatically downloaded into the app's own data directory on first launch in dev mode (no `sudo` on macOS, no UAC prompt on Windows).
+- **Embedded SSH Keys:** Generates an app-internal `Ed25519` keypair in pure Python on first launch without requiring `ssh-keygen`.
+- **Native Brand Icons:** Generates macOS (`.icns`) and Windows (`.ico`) icons in pure Python with zero external image dependencies.
+- **In-App Onboarding:** Enter your RunPod API key on the first screen, verify your connection, and start playing.
+
+### Build a Standalone Installer (`.dmg` / `Setup.exe`)
+
+Bundle Python, the UI, icons, and Moonlight into a single self-contained installer:
 
 ```bash
-# macOS'ta imzası doğrulanmış dist/runpod_now.app ve dist/runpod_now-macOS-Installer.dmg üretir
-# Windows'ta dist/runpod_now-Windows-Setup.exe (Inno Setup yoksa tek tıkla kurulan .zip) üretir
+# macOS: produces signed dist/runpod_now.app and dist/runpod_now-macOS-Installer.dmg
+# Windows: produces dist/runpod_now-Windows-Setup.exe (or a one-click .zip if Inno Setup is absent)
 .venv/bin/runpod-now build-installer
 ```
 
-### GitHub Actions ile Otomatik Build & Yayınlama
+### Automated GitHub Actions Workflows
 
-Depoda hazır 3 iş akışı (`.github/workflows/`) bulunur:
-- **`ci.yml`:** `ubuntu-latest`, `macos-latest` ve `windows-latest` üzerinde tüm pytest paketini çalıştırır.
-- **`docker-image.yml`:** `docker/Dockerfile` imajını `linux/amd64` için derleyip otomatik olarak `ghcr.io/mertcanureten/runpod-now:latest` adresine yükler.
-- **`release-installers.yml`:** `v*` etiketi (`git tag v0.1.0 && git push --tags`) gönderildiğinde macOS `.dmg` ve Windows `Setup.exe` kurulum paketlerini derleyip GitHub Release'e ekler.
+Three workflows live under [`.github/workflows/`](.github/workflows):
+
+- **`ci.yml`:** Runs the full `pytest` suite across `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+- **`docker-image.yml`:** Builds `docker/Dockerfile` for `linux/amd64` and pushes it to `ghcr.io/mertcanureten/runpod-now:latest`.
+- **`release-installers.yml`:** On `v*` tags (`git tag v0.1.0 && git push --tags`), builds the standalone macOS `.dmg` and Windows `Setup.exe` installers and attaches them to the GitHub Release.
 
 ---
 
-## Geliştirici Ortamından Çalıştırma (macOS & Windows)
+## First-Time Steam Login
 
-### 1. Projeyi Kurma
+You never enter your Steam password into `runpod_now`. Once connected over Moonlight:
+
+1. Start a session with **Steam Big Picture** (or click **Play** on any game).
+2. On your very first session, click **Pair PIN** (or open Moonlight) and approve the 4-digit PIN in the **Sunshine Web UI** using the auto-generated credentials shown in the app (`gamer` / one-click copy password).
+3. Sign in directly inside Steam (scanning the QR code with the Steam Mobile app is fastest) and install/launch your game onto `/workspace`.
+   - *Tip:* For Windows-only games, enable **Steam Play for all other titles** under Steam **Settings → Compatibility** to run via Proton.
+4. Close sessions with **Save & Shut Down**. Steam login files (`loginusers.vdf`, `config.vdf`) and Sunshine pairing certificates are saved locally and restored automatically on future sessions.
+
+---
+
+## Developer Setup (macOS & Windows)
+
+### 1. Install Dependencies
 ```bash
 uv sync --extra dev
 ```
 
-### 2. Sistem Denetimi (`doctor`) ve Sürüm Kontrolü
+### 2. Run Diagnostics & Version Check
 ```bash
 .venv/bin/runpod-now --version
 .venv/bin/runpod-now doctor
 ```
 
-### 3. Masaüstü Uygulamasını Açma
+### 3. Launch the Desktop App
 ```bash
 .venv/bin/runpod-now ui
+# or the consoleless GUI entry point:
+.venv/bin/runpod-now-app
+# or open in your default browser:
+.venv/bin/runpod-now ui --browser
 ```
-*(Geliştirici ortamında ilk açılışta Moonlight sistemde yoksa uygulama kendi `vendor/` klasörüne otomatik indirip kurar.)*
+
+### 4. Create a Double-Clickable Desktop Launcher
+```bash
+.venv/bin/runpod-now install-desktop
+```
+- **macOS:** Creates `~/Applications/runpod_now.app` with the native brand icon.
+- **Windows:** Creates a consoleless `runpod_now.vbs` launcher on the Desktop.
 
 ---
 
-## Docker İmajını Yerelden Build & Push Etme
+## Building the Container Image Locally (Optional)
 
-RunPod pod'ları `linux/amd64` mimarisinde çalışır. Apple Silicon Mac'te build alıyorsanız `--platform linux/amd64` kullanın:
+RunPod pods run on `linux/amd64`. If building on Apple Silicon, pass `--platform linux/amd64`:
 
 ```bash
 docker buildx build \
@@ -85,65 +112,46 @@ docker buildx build \
 
 ---
 
-## Masaüstü Uygulaması (macOS & Windows)
-
-`runpod_now` tarayıcı sekmesine ihtiyaç duymadan işletim sisteminin yerleşik pencere katmanıyla (**macOS Cocoa/WKWebView** ve **Windows Edge WebView2**) bağımsız bir masaüstü uygulaması olarak çalışır:
+## CLI Usage
 
 ```bash
-# Doğrudan masaüstü uygulaması penceresini açar
-.venv/bin/runpod-now ui
-# veya konsolsuz GUI ikili dosyası ile:
-.venv/bin/runpod-now-app
-```
-*(Windows'ta `.venv\Scripts\runpod-now-app.exe` siyah terminal penceresi açmadan doğrudan masaüstü penceresini başlatır.)*
-
-### Çift Tıklanabilir Uygulama Paketi Oluşturma (`.app` / Masaüstü Kısayolu)
-
-Terminal açmadan Spotlight, Dock, Finder veya Windows Masaüstü üzerinden çift tıklayarak başlatmak için:
-
-```bash
-.venv/bin/runpod-now install-desktop
-```
-- **macOS:** `~/Applications/runpod_now.app` uygulama paketini (ikonuyla birlikte) oluşturur (Dock'a sabitleyebilirsiniz).
-- **Windows:** Masaüstünde konsolsuz `runpod_now.vbs` başlatıcısını oluşturur.
-- *(İsteğe bağlı olarak yine web tarayıcısında açmak isterseniz `runpod-now ui --browser` kullanabilirsiniz.)*
-
----
-
-## Komut Satırı (CLI) Kullanımı
-
-```bash
-# 0. Kurulumu, SSH anahtarını, Moonlight'ı, save kasasını ve RunPod bağlantısını denetle
+# 0. Check configuration, SSH keys, Moonlight, local save vault, and RunPod API access
 runpod-now doctor
 runpod-now --version
 
-# 1. Müsait EU GPU'larını ve fiyatları gör
+# 1. List available EU GPUs and hourly rates
 runpod-now gpus
 
-# 2. Oyun oturumu başlat (GPU kirala -> save'leri yükle -> Moonlight'ı aç)
+# 2. Start a gaming session (rent GPU -> restore saves -> launch Moonlight)
 runpod-now up
 
-# İlk oturumda Sunshine Web UI kullanıcı/şifresini görüp Moonlight PIN eşleştirmesi yapın:
+# View active pod details, Sunshine Web UI URL, and generated credentials
 runpod-now status
 
-# 3. Oynarken ara yedek (checkpoint) almak isterseniz
-runpod-now sync --note "boss-oncesi"
+# 3. Take an incremental checkpoint save mid-session
+runpod-now sync --note "before-boss"
 
-# 4. Oturumu kapat (Steam Cloud bekle -> save'leri yerel kasaya çek & doğrula -> pod'u sil)
+# 4. Shut down safely (wait for Steam Cloud -> download & verify saves -> terminate pod)
 runpod-now down
 
-# 5. Yerel save geçmişini gör / eski kayda dön
+# 5. Inspect local save snapshots / roll back to an earlier snapshot
 runpod-now saves list
 runpod-now saves rollback <SNAPSHOT_ID>
 
-# 6. Açık unutulmuş pod var mı kontrol et (aktif oturumu korur)
+# 6. Check for any orphaned runpod-now pods (protects active session)
 runpod-now recover
 ```
 
 ---
 
-## Testleri Çalıştırma
+## Running Tests
 
 ```bash
 pytest -v
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
