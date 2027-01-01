@@ -14,7 +14,10 @@ import argparse
 import hashlib
 import json
 import os
-import pwd
+try:
+    import pwd
+except ImportError:  # Windows host running unit tests
+    pwd = None  # type: ignore[assignment]
 import shlex
 import shutil
 import subprocess
@@ -77,7 +80,7 @@ class HydrateResult:
 
 def _chown_recursive(path: Path, username: str) -> None:
     """Ensure restored files belong to `gamer` when save_agent runs via root SSH."""
-    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+    if pwd is None or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return
     try:
         pw = pwd.getpwnam(username)
@@ -98,6 +101,8 @@ def _chown_recursive(path: Path, username: str) -> None:
 
 
 def _user_exists(username: str) -> bool:
+    if pwd is None:
+        return False
     try:
         pwd.getpwnam(username)
         return True
