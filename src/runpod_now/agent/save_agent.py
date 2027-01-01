@@ -1,0 +1,557 @@
+"""Remote Save Agent — runs inside the RunPod container (stdlib-only).
+
+Handles:
+1. Graceful Steam shutdown & waiting for Steam Cloud sync to finish.
+2. Ludusavi save backup / restore across Linux & Proton prefixes (running as gamer user).
+3. Optional Steam login config persistence for ephemeral pods (fixing file ownership).
+4. Extra custom path backup / restore.
+5. Deterministic tar.gz packaging + SHA-256 verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pwd
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+STEAM_CONFIG_FILES = (
+    "loginusers.vdf",
+    "config.vdf",
+    "DialogConfig.vdf",
+)
+
+
+@dataclass
+class BackupResult:
+    archive_path: str
+    sha256: str
+    size_bytes: int
+    file_count: int
+    steam_cloud_synced: bool
+    ludusavi_games: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "archive_path": self.archive_path,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+            "file_count": self.file_count,
+            "steam_cloud_synced": self.steam_cloud_synced,
+            "ludusavi_games": self.ludusavi_games,
+            "warnings": self.warnings,
+        }
+
+
+@dataclass
+class HydrateResult:
+    status: str
+    sha256_verified: bool
+    ludusavi_restored: bool
+    steam_config_restored: bool
+    extra_paths_restored: int
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "sha256_verified": self.sha256_verified,
+            "ludusavi_restored": self.ludusavi_restored,
+            "steam_config_restored": self.steam_config_restored,
+            "extra_paths_restored": self.extra_paths_restored,
+            "warnings": self.warnings,
+        }
+
+
+def _chown_recursive(path: Path, username: str) -> None:
+    """Ensure restored files belong to `gamer` when save_agent runs via root SSH."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    try:
+        pw = pwd.getpwnam(username)
+    except KeyError:
+        return
+    uid, gid = pw.pw_uid, pw.pw_gid
+    try:
+        os.chown(path, uid, gid)
+    except OSError:
+        pass
+    if path.is_dir():
+        for root, dirs, files in os.walk(path):
+            for name in dirs + files:
+                try:
+                    os.chown(os.path.join(root, name), uid, gid)
+                except OSError:
+                    pass
+
+
+def _user_exists(username: str) -> bool:
+    try:
+        pwd.getpwnam(username)
+        return True
+    except KeyError:
+        return False
+
+
+def _wrap_as_user(cmd: list[str], username: str | None) -> list[str]:
+    if username and hasattr(os, "geteuid") and os.geteuid() == 0 and _user_exists(username):
+        quoted = " ".join(shlex.quote(part) for part in cmd)
+        env_prefix = (
+            "DISPLAY=${DISPLAY:-:99} "
+            "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/runtime-gamer} "
+            "PULSE_SERVER=${PULSE_SERVER:-unix:/tmp/runtime-gamer/pulse/native} "
+        )
+        return ["su", "-", username, "-c", env_prefix + quoted]
+    return cmd
+
+
+def compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+    """Safely extract tar.gz blocking path traversal (zip-slip)."""
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            member_path = (dest_dir / member.name).resolve()
+            if not str(member_path).startswith(str(dest_resolved) + os.sep) and member_path != dest_resolved:
+                raise ValueError(f"Unsafe path in archive: {member.name}")
+            if member.issym() or member.islnk():
+                raise ValueError(f"Symlinks/hardlinks not permitted in save archive: {member.name}")
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(dest_dir, filter="data")
+        else:
+            tf.extractall(dest_dir)
+
+
+def pack_directory(source_dir: Path, archive_path: Path) -> tuple[str, int, int]:
+    """Pack source_dir into archive_path and return (sha256, size_bytes, file_count)."""
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    file_count = 0
+    files = sorted(p for p in source_dir.rglob("*") if p.is_file())
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for file_path in files:
+            rel = file_path.relative_to(source_dir).as_posix()
+            tf.add(file_path, arcname=rel, recursive=False)
+            file_count += 1
+    digest = compute_sha256(archive_path)
+    size_bytes = archive_path.stat().st_size
+    return digest, size_bytes, file_count
+
+
+def is_steam_running(run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> bool:
+    """Check whether Steam main binary or steamwebhelper process is active."""
+    try:
+        res = run_cmd(
+            ["pgrep", "-x", "steam"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and bool(res.stdout.strip()):
+            return True
+        res2 = run_cmd(
+            ["pgrep", "-f", "steamwebhelper"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res2.returncode == 0 and bool(res2.stdout.strip())
+    except FileNotFoundError:
+        return False
+
+
+def graceful_shutdown_steam(
+    wait_sec: int = 90,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    steam_user: str | None = "gamer",
+) -> bool:
+    """Gracefully shut down Steam so Steam Cloud uploads complete before pod termination.
+
+    Returns True if Steam was not running or exited cleanly within wait_sec.
+    """
+    if not is_steam_running(run_cmd=run_cmd):
+        return True
+
+    cmd = _wrap_as_user(["steam", "-shutdown"], steam_user)
+    try:
+        run_cmd(cmd, capture_output=True, text=True, check=False, timeout=15)
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + max(1, wait_sec)
+    while time.monotonic() < deadline:
+        if not is_steam_running(run_cmd=run_cmd):
+            return True
+        sleep_fn(2.0)
+
+    return not is_steam_running(run_cmd=run_cmd)
+
+
+def run_ludusavi_backup(
+    target_dir: Path,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    steam_user: str | None = "gamer",
+) -> tuple[list[str], list[str]]:
+    """Run Ludusavi backup into target_dir as gamer user. Returns (games_backed_up, warnings)."""
+    warnings: list[str] = []
+    games: list[str] = []
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if steam_user:
+        _chown_recursive(target_dir, steam_user)
+    if shutil.which("ludusavi") is None:
+        warnings.append("ludusavi binary not found; skipping Ludusavi scan")
+        return games, warnings
+
+    cmd = _wrap_as_user(["ludusavi", "backup", "--force", "--api", "--path", str(target_dir)], steam_user)
+    res = run_cmd(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        warnings.append(f"ludusavi backup exited with {res.returncode}: {res.stderr.strip()}")
+    if res.stdout.strip():
+        try:
+            payload = json.loads(res.stdout)
+            games_dict = payload.get("games", {})
+            if isinstance(games_dict, dict):
+                games = sorted(games_dict.keys())
+        except json.JSONDecodeError:
+            warnings.append("Could not parse Ludusavi JSON output")
+    return games, warnings
+
+
+def run_ludusavi_restore(
+    source_dir: Path,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    steam_user: str | None = "gamer",
+) -> tuple[bool, list[str]]:
+    """Restore saves from Ludusavi backup directory as gamer user."""
+    warnings: list[str] = []
+    if not source_dir.exists():
+        return False, warnings
+    if shutil.which("ludusavi") is None:
+        warnings.append("ludusavi binary not found; skipping Ludusavi restore")
+        return False, warnings
+
+    if steam_user:
+        _chown_recursive(source_dir, steam_user)
+    cmd = _wrap_as_user(["ludusavi", "restore", "--force", "--api", "--path", str(source_dir)], steam_user)
+    res = run_cmd(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        warnings.append(f"ludusavi restore exited with {res.returncode}: {res.stderr.strip()}")
+        return False, warnings
+    return True, warnings
+
+
+def create_backup_snapshot(
+    output_archive: Path,
+    *,
+    graceful_shutdown: bool = True,
+    steam_wait_sec: int = 90,
+    sync_steam_config: bool = True,
+    steam_home: Path | None = None,
+    sunshine_dir: Path | None = None,
+    steam_user: str = "gamer",
+    extra_paths: list[Path] | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> BackupResult:
+    """Create a complete save snapshot archive on the remote pod."""
+    warnings: list[str] = []
+    steam_dir = steam_home or Path(f"/home/{steam_user}/.local/share/Steam")
+    sunshine_cfg_dir = sunshine_dir or (
+        Path(f"/home/{steam_user}/.config/sunshine")
+        if steam_home is None
+        else steam_home.parent / ".config" / "sunshine"
+    )
+
+    steam_synced = True
+    if graceful_shutdown:
+        steam_synced = graceful_shutdown_steam(
+            wait_sec=steam_wait_sec,
+            run_cmd=run_cmd,
+            sleep_fn=sleep_fn,
+            steam_user=steam_user,
+        )
+        if not steam_synced:
+            warnings.append("Steam did not exit within timeout; Steam Cloud sync may be incomplete")
+
+    with tempfile.TemporaryDirectory(prefix="runpod_now_backup_") as tmp:
+        staging = Path(tmp)
+        os.chmod(staging, 0o755)
+
+        # 1. Ludusavi backup
+        ludusavi_dir = staging / "ludusavi"
+        games, l_warnings = run_ludusavi_backup(ludusavi_dir, run_cmd=run_cmd, steam_user=steam_user)
+        warnings.extend(l_warnings)
+
+        # 2. Optional Steam config/auth files & Sunshine pairing state for seamless ephemeral pod re-login
+        if sync_steam_config:
+            cfg_src = steam_dir / "config"
+            cfg_dst = staging / "steam_config"
+            if cfg_src.exists():
+                cfg_dst.mkdir(parents=True, exist_ok=True)
+                for fname in STEAM_CONFIG_FILES:
+                    src_file = cfg_src / fname
+                    if src_file.is_file():
+                        shutil.copy2(src_file, cfg_dst / fname)
+
+            if sunshine_cfg_dir.exists():
+                sun_dst = staging / "sunshine_state"
+                state_file = sunshine_cfg_dir / "sunshine_state.json"
+                if state_file.is_file():
+                    sun_dst.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(state_file, sun_dst / "sunshine_state.json")
+                creds_src = sunshine_cfg_dir / "credentials"
+                if creds_src.is_dir():
+                    sun_dst.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(creds_src, sun_dst / "credentials", dirs_exist_ok=True)
+
+        # 3. Extra user-specified paths
+        extra_index: list[dict[str, str]] = []
+        extra_root = staging / "extra_paths"
+        for idx, raw_path in enumerate(extra_paths or []):
+            src = Path(raw_path).expanduser()
+            if not src.exists():
+                warnings.append(f"Extra path not found: {src}")
+                continue
+            slot = f"item_{idx}"
+            dst = extra_root / slot
+            if src.is_dir():
+                shutil.copytree(src, dst, symlinks=False)
+                kind = "dir"
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                kind = "file"
+            extra_index.append({"slot": slot, "target": str(src), "kind": kind})
+
+        if extra_index:
+            extra_root.mkdir(parents=True, exist_ok=True)
+            (extra_root / "index.json").write_text(json.dumps(extra_index, indent=2), encoding="utf-8")
+
+        # 4. Write metadata marker so even an empty initial backup is a valid archive
+        meta = {
+            "steam_cloud_synced": steam_synced,
+            "ludusavi_games": games,
+            "warnings": warnings,
+        }
+        (staging / "agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        digest, size_bytes, file_count = pack_directory(staging, output_archive)
+
+    return BackupResult(
+        archive_path=str(output_archive),
+        sha256=digest,
+        size_bytes=size_bytes,
+        file_count=file_count,
+        steam_cloud_synced=steam_synced,
+        ludusavi_games=games,
+        warnings=warnings,
+    )
+
+
+def hydrate_from_snapshot(
+    archive_path: Path,
+    expected_sha256: str | None = None,
+    *,
+    sync_steam_config: bool = True,
+    steam_home: Path | None = None,
+    sunshine_dir: Path | None = None,
+    steam_user: str = "gamer",
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> HydrateResult:
+    """Verify and restore saves from an uploaded snapshot archive."""
+    warnings: list[str] = []
+    steam_dir = steam_home or Path(f"/home/{steam_user}/.local/share/Steam")
+    sunshine_cfg_dir = sunshine_dir or (
+        Path(f"/home/{steam_user}/.config/sunshine")
+        if steam_home is None
+        else steam_home.parent / ".config" / "sunshine"
+    )
+
+    actual_sha = compute_sha256(archive_path)
+    sha_ok = expected_sha256 is None or actual_sha.lower() == expected_sha256.lower()
+    if not sha_ok:
+        raise ValueError(f"SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+
+    ludusavi_restored = False
+    steam_cfg_restored = False
+    sunshine_restored = False
+    extra_restored = 0
+
+    with tempfile.TemporaryDirectory(prefix="runpod_now_hydrate_") as tmp:
+        staging = Path(tmp)
+        os.chmod(staging, 0o755)
+        safe_extract_tar(archive_path, staging)
+
+        # 1. Restore Ludusavi saves
+        ludusavi_dir = staging / "ludusavi"
+        if ludusavi_dir.exists() and any(ludusavi_dir.iterdir()):
+            ludusavi_restored, l_warnings = run_ludusavi_restore(
+                ludusavi_dir,
+                run_cmd=run_cmd,
+                steam_user=steam_user,
+            )
+            warnings.extend(l_warnings)
+
+        # 2. Restore Steam config & Sunshine pairing state & ensure gamer user ownership
+        cfg_src = staging / "steam_config"
+        if sync_steam_config and cfg_src.exists():
+            cfg_dst = steam_dir / "config"
+            cfg_dst.mkdir(parents=True, exist_ok=True)
+            for fname in STEAM_CONFIG_FILES:
+                src_file = cfg_src / fname
+                if src_file.is_file():
+                    dst_file = cfg_dst / fname
+                    shutil.copy2(src_file, dst_file)
+                    os.chmod(dst_file, 0o600)
+                    steam_cfg_restored = True
+            _chown_recursive(steam_dir, steam_user)
+
+        sun_src = staging / "sunshine_state"
+        if sync_steam_config and sun_src.exists():
+            sunshine_cfg_dir.mkdir(parents=True, exist_ok=True)
+            state_src = sun_src / "sunshine_state.json"
+            if state_src.is_file():
+                state_dst = sunshine_cfg_dir / "sunshine_state.json"
+                shutil.copy2(state_src, state_dst)
+                try:
+                    os.chmod(state_dst, 0o600)
+                except OSError:
+                    pass
+                sunshine_restored = True
+            creds_src = sun_src / "credentials"
+            if creds_src.is_dir():
+                creds_dst = sunshine_cfg_dir / "credentials"
+                creds_dst.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(creds_dst, 0o700)
+                except OSError:
+                    pass
+                shutil.copytree(creds_src, creds_dst, dirs_exist_ok=True)
+                for root_dir, _dirs, files in os.walk(creds_dst):
+                    for fname in files:
+                        try:
+                            os.chmod(os.path.join(root_dir, fname), 0o600)
+                        except OSError:
+                            pass
+                sunshine_restored = True
+            _chown_recursive(sunshine_cfg_dir, steam_user)
+            if (
+                sunshine_restored
+                and steam_home is None
+                and hasattr(os, "geteuid")
+                and os.geteuid() == 0
+            ):
+                try:
+                    run_cmd(
+                        ["pkill", "-TERM", "-x", "sunshine"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+
+        # 3. Restore extra paths & ensure gamer user ownership
+        index_file = staging / "extra_paths" / "index.json"
+        if index_file.is_file():
+            entries = json.loads(index_file.read_text(encoding="utf-8"))
+            for entry in entries:
+                slot_path = staging / "extra_paths" / entry["slot"]
+                target = Path(entry["target"])
+                if not slot_path.exists():
+                    continue
+                if entry.get("kind") == "dir":
+                    target.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(slot_path, target, dirs_exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(slot_path, target)
+                _chown_recursive(target, steam_user)
+                extra_restored += 1
+
+    return HydrateResult(
+        status="ok",
+        sha256_verified=sha_ok,
+        ludusavi_restored=ludusavi_restored,
+        steam_config_restored=steam_cfg_restored,
+        extra_paths_restored=extra_restored,
+        warnings=warnings,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="runpod_now remote save agent")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_backup = sub.add_parser("backup", help="Create a verified save snapshot archive")
+    p_backup.add_argument("--output", required=True, help="Output .tar.gz path")
+    p_backup.add_argument("--graceful-shutdown", action="store_true")
+    p_backup.add_argument("--steam-wait-sec", type=int, default=90)
+    p_backup.add_argument("--sync-steam-config", action="store_true")
+    p_backup.add_argument("--steam-home", default=None)
+    p_backup.add_argument("--extra-path", action="append", default=[])
+
+    p_hydrate = sub.add_parser("hydrate", help="Restore saves from snapshot archive")
+    p_hydrate.add_argument("--archive", required=True, help="Input .tar.gz path")
+    p_hydrate.add_argument("--sha256", default=None)
+    p_hydrate.add_argument("--sync-steam-config", action="store_true")
+    p_hydrate.add_argument("--steam-home", default=None)
+
+    args = parser.parse_args(argv)
+
+    if args.command == "backup":
+        res = create_backup_snapshot(
+            Path(args.output),
+            graceful_shutdown=args.graceful_shutdown,
+            steam_wait_sec=args.steam_wait_sec,
+            sync_steam_config=args.sync_steam_config,
+            steam_home=Path(args.steam_home) if args.steam_home else None,
+            extra_paths=[Path(p) for p in args.extra_path],
+        )
+        print(json.dumps(res.to_dict()))
+        return 0
+
+    if args.command == "hydrate":
+        res = hydrate_from_snapshot(
+            Path(args.archive),
+            expected_sha256=args.sha256,
+            sync_steam_config=args.sync_steam_config,
+            steam_home=Path(args.steam_home) if args.steam_home else None,
+        )
+        print(json.dumps(res.to_dict()))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

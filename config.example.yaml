@@ -1,0 +1,79 @@
+# runpod_now Yapılandırma Şablonu
+# Bu dosyayı kopyalayarak `~/.runpod_now/config.yaml` (veya proje kökünde `config.yaml`) olarak kullanabilirsiniz.
+# RunPod API anahtarını güvenlik için ortam değişkeni olarak vermeniz önerilir:
+#   macOS/Linux: export RUNPOD_API_KEY="rpa_..."
+#   Windows PS : $env:RUNPOD_API_KEY="rpa_..."
+
+provider:
+  name: runpod
+  # Boş bırakılırsa RUNPOD_API_KEY ortam değişkeninden okunur
+  api_key: ""
+  # Docker Hub / GHCR üzerindeki streaming imajınız (varsayılan hazır public imaj)
+  docker_image: "ghcr.io/mertcanureten/runpod-now:latest"
+  # Türkiye için düşük gecikmeli Avrupa veri merkezleri
+  allowed_datacenters:
+    - EU-RO-1
+    - EU-CZ-1
+    - EU-SE-1
+    - EU-NL-1
+    - EU-FR-1
+  # Tercih sırasına göre GPU listesi (ilk müsait ve bütçe içi olan seçilir)
+  gpu_preferences:
+    - "NVIDIA RTX 4000 Ada Generation"
+    - "NVIDIA L4"
+    - "NVIDIA GeForce RTX 3090"
+    - "NVIDIA GeForce RTX 4090"
+    - "NVIDIA RTX A4000"
+  max_hourly_price_usd: 0.55
+  min_vram_gb: 16
+  cloud_type: "COMMUNITY" # COMMUNITY (daha ucuz) veya SECURE
+  # Opsiyonel: Tailscale Auth Key verirseniz NAT port eşleşmesi olmadan doğrudan 100.x.y.z üzerinden 1:1 UDP akışı sağlanır
+  tailscale_auth_key: ""
+
+storage:
+  # Seçilen strateji: Geçici (Ephemeral) Disk — aylık sabit depolama maliyeti $0
+  mode: "ephemeral"
+  container_disk_gb: 25
+  ephemeral_volume_gb: 120 # /workspace altında oyun indirmeleri için geçici NVMe disk
+  network_volume_id: null  # İleride kalıcı disk isterseniz ID girebilirsiniz
+
+ssh:
+  # Boş bırakılırsa ~/.ssh/id_ed25519 veya ~/.ssh/id_rsa otomatik bulunur
+  private_key_path: null
+  public_key_path: null
+  username: "root"
+  connect_timeout_sec: 15
+  ready_timeout_sec: 300
+
+saves:
+  # Boş bırakılırsa işletim sistemine uygun dizin kullanılır:
+  # macOS  : ~/Library/Application Support/runpod_now/saves (veya ~/.runpod_now/saves)
+  # Windows: %LOCALAPPDATA%\runpod_now\saves
+  local_vault_dir: null
+  max_snapshots: 10
+  # Steam Cloud senkronizasyonunun tamamlanması için maksimum bekleme süresi (saniye)
+  steam_cloud_wait_sec: 90
+  # Ephemeral podlarda her seferinde tekrar QR taratmamak için Steam oturum config'ini yerel kasada sakla
+  sync_steam_config: true
+  # Ludusavi dışında ayrıca yedeklemek istediğiniz özel konteyner içi yollar
+  extra_remote_paths: []
+
+safety:
+  # Moonlight bağlantısı kesilince otomatik yedek + kapanma süresi (dakika)
+  idle_timeout_minutes: 15
+  # Tek oturum maksimum süre sınırı (dakika) — unutma koruması
+  max_session_minutes: 240
+  # Oturum içi otomatik checkpoint aralığı (dakika)
+  checkpoint_interval_minutes: 10
+  # Pod'un idle kalınca kendini kapatabilmesi için API anahtarını watchdog'a aktar
+  enable_remote_self_terminate: true
+
+moonlight:
+  auto_launch: true
+  # Boş bırakılırsa macOS (/Applications/Moonlight.app) veya Windows (Program Files) otomatik bulunur
+  executable_path: null
+  default_app: "Steam"
+  width: 1920
+  height: 1080
+  fps: 60
+  bitrate_kbps: 25000

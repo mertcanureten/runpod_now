@@ -1,0 +1,20 @@
+{
+  "env": {
+    "STEAM_COMPAT_CLIENT_INSTALL_PATH": "/home/gamer/.local/share/Steam",
+    "STEAM_COMPAT_DATA_PATH": "/workspace/steam/compatdata"
+  },
+  "apps": [
+    {
+      "name": "Steam",
+      "output": "",
+      "detached": [
+        "steam -bigpicture -tenfoot"
+      ],
+      "image-path": "steam.png"
+    },
+    {
+      "name": "Desktop",
+      "image-path": "desktop.png"
+    }
+  ]
+}

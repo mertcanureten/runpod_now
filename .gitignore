@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.coverage
+
+# Local user config & secrets
+config.yaml
+.env
+*.pem
+*.key
+
+# Local save backups / test artifacts
+saves/
+.runpod_now/
+.taste-skill/
+
+# OS
+.DS_Store
+Thumbs.db

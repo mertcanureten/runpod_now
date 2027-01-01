@@ -1,0 +1,609 @@
+"""End-to-end cloud gaming session orchestrator.
+
+Coordinates:
+- Pre-flight validation (SSH keys, Docker image, RunPod API key) BEFORE spending money
+- Stale session reconciliation (if remote watchdog already terminated an idle pod)
+- Multi-datacenter EU fallback & ephemeral pod provisioning (RunPod API)
+- Automatic cleanup if provisioning fails mid-boot
+- Save hydration from local vault -> remote pod on startup
+- Live checkpoint sync & background auto-checkpoint timer
+- Safe shutdown: graceful Steam exit (Steam Cloud sync) -> Ludusavi backup ->
+  verified SFTP download -> local vault commit -> pod termination
+- Orphan pod recovery
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import shlex
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from runpod_now.bootstrap import ensure_ssh_keypair
+from runpod_now.config import AppConfig
+from runpod_now.models import GpuOffer, PodInfo, SessionRecord, StorageMode, SyncManifest
+from runpod_now.moonlight import launch_moonlight
+from runpod_now.providers.base import CloudGpuProvider, PodLaunchSpec
+from runpod_now.providers.runpod import RunPodProvider, select_best_gpu_from_offers
+from runpod_now.state import StateStore
+from runpod_now.sync.transport import ParamikoTransport, RemoteTransport
+from runpod_now.sync.vault import SaveVault
+
+REMOTE_HYDRATE_ARCHIVE = "/workspace/saves_staging/hydrate.tar.gz"
+REMOTE_BACKUP_ARCHIVE = "/workspace/saves_staging/backup.tar.gz"
+TERMINATED_STATUSES = {"EXITED", "TERMINATED", "DEAD", "STOPPED"}
+
+
+@dataclass
+class UpResult:
+    session: SessionRecord
+    hydrated_snapshot_id: str | None
+    moonlight_host: str | None
+    moonlight_web_ui: str | None
+    moonlight_launched: bool
+    moonlight_message: str
+
+
+@dataclass
+class DownResult:
+    session: SessionRecord
+    saved_manifest: SyncManifest | None
+    pod_terminated: bool
+    duration_minutes: float
+    estimated_cost_usd: float
+
+
+TransportFactory = Callable[[PodInfo, AppConfig], RemoteTransport]
+
+
+def default_transport_factory(pod: PodInfo, cfg: AppConfig) -> RemoteTransport:
+    if not pod.public_ip or not pod.ssh_port:
+        raise RuntimeError(f"Pod {pod.pod_id} has no public SSH endpoint yet")
+    return ParamikoTransport(
+        host=pod.public_ip,
+        port=pod.ssh_port,
+        username=cfg.ssh.username,
+        private_key_path=cfg.ssh.resolve_private_key(),
+        connect_timeout_sec=cfg.ssh.connect_timeout_sec,
+    )
+
+
+class SessionManager:
+    """Orchestrates the full GeForce Now-like session lifecycle."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        provider: CloudGpuProvider | None = None,
+        state_store: StateStore | None = None,
+        vault: SaveVault | None = None,
+        transport_factory: TransportFactory = default_transport_factory,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        moonlight_launcher: Callable[..., tuple[bool, str]] = launch_moonlight,
+        log_fn: Callable[[str], None] = lambda _msg: None,
+        skip_preflight: bool = False,
+    ) -> None:
+        self.config = config
+        self._provider = provider
+        self.state = state_store or StateStore()
+        self.vault = vault or SaveVault(
+            config.saves.resolve_vault_dir(),
+            max_snapshots=config.saves.max_snapshots,
+        )
+        self.transport_factory = transport_factory
+        self.sleep_fn = sleep_fn
+        self.moonlight_launcher = moonlight_launcher
+        self.log = log_fn
+        self.skip_preflight = skip_preflight
+        self._op_lock = threading.RLock()
+
+    @property
+    def provider(self) -> CloudGpuProvider:
+        if self._provider is None:
+            self._provider = RunPodProvider(self.config.provider.resolved_api_key())
+        return self._provider
+
+    def validate_preflight(self) -> None:
+        """Verify local prerequisites BEFORE creating a billed RunPod GPU pod."""
+        if self.skip_preflight:
+            return
+        if self._provider is None and not self.config.provider.resolved_api_key():
+            raise ValueError(
+                "RunPod API anahtarı eksik! `RUNPOD_API_KEY` ortam değişkenini ayarlayın veya Ayarlar'dan girin."
+            )
+        if self._provider is None and self.config.provider.is_placeholder_image():
+            raise ValueError(
+                f"Docker imajı henüz ayarlanmamış ({self.config.provider.docker_image}). "
+                "Lütfen kendi GHCR/Docker Hub imaj adresinizi config.yaml veya Ayarlar ekranından girin."
+            )
+        pub_key = self.config.ssh.resolve_public_key()
+        priv_key = self.config.ssh.resolve_private_key()
+        if not pub_key or (self.transport_factory is default_transport_factory and not priv_key):
+            # Auto-generate embedded app-internal Ed25519 SSH keypair (zero manual setup)
+            priv_gen, pub_gen, created = ensure_ssh_keypair(self.config)
+            if created:
+                self.log(f"Uygulama içi SSH anahtar çifti otomatik oluşturuldu ({priv_gen.name}).")
+            if not pub_gen:
+                raise ValueError("SSH anahtar çifti otomatik oluşturulamadı.")
+
+    def reconcile_active_session(self) -> SessionRecord | None:
+        """Sync local active session state against actual RunPod pod status.
+
+        If the remote watchdog (or user in RunPod console) already terminated the pod,
+        cleanly archives the stale local session so `up` and `status` stay accurate.
+        """
+        with self._op_lock:
+            active = self.state.get_active()
+            if active is None:
+                return None
+
+            try:
+                remote_pod = self.provider.get_pod(active.pod.pod_id)
+            except Exception:
+                # Network/API hiccup or missing API key — return cached local state
+                return active
+
+            if remote_pod is None or remote_pod.status.upper() in TERMINATED_STATUSES:
+                self.log(
+                    f"Pod {active.pod.pod_id} uzaktan kapanmış ({remote_pod.status if remote_pod else 'silinmiş'}); "
+                    "yerel oturum kaydı arşivleniyor."
+                )
+                now = datetime.now(timezone.utc)
+                active.ended_at = now
+                active.active = False
+                active.estimated_cost_usd = active.current_estimated_cost(now)
+                active.metadata["end_reason"] = "terminated_remotely"
+                self.state.archive_active(active)
+                return None
+
+            # Keep cached tailscale_ip & price if API omits costPerHr momentarily
+            if active.pod.tailscale_ip and not remote_pod.tailscale_ip:
+                remote_pod.tailscale_ip = active.pod.tailscale_ip
+            if not remote_pod.hourly_price_usd and active.pod.hourly_price_usd:
+                remote_pod.hourly_price_usd = active.pod.hourly_price_usd
+            if not remote_pod.gpu_name and active.pod.gpu_name:
+                remote_pod.gpu_name = active.pod.gpu_name
+
+            active.pod = remote_pod
+            self.state.set_active(active)
+            return active
+
+    def _build_env(
+        self,
+        *,
+        sunshine_user: str | None = None,
+        sunshine_pass: str | None = None,
+    ) -> dict[str, str]:
+        env: dict[str, str] = {
+            "STREAM_RESOLUTION": f"{self.config.moonlight.width}x{self.config.moonlight.height}",
+            "IDLE_TIMEOUT_MINUTES": str(self.config.safety.idle_timeout_minutes),
+            "MAX_SESSION_MINUTES": str(self.config.safety.max_session_minutes),
+            "ENABLE_SELF_TERMINATE": "1" if self.config.safety.enable_remote_self_terminate else "0",
+        }
+        if sunshine_user:
+            env["SUNSHINE_USER"] = sunshine_user
+        if sunshine_pass:
+            env["SUNSHINE_PASS"] = sunshine_pass
+        pub_key = self.config.ssh.resolve_public_key()
+        if pub_key:
+            env["PUBLIC_KEY"] = pub_key
+        ts_key = self.config.provider.resolved_tailscale_key()
+        if ts_key:
+            env["TAILSCALE_AUTHKEY"] = ts_key
+        if self.config.safety.enable_remote_self_terminate:
+            api_key = self.config.provider.resolved_api_key()
+            if api_key:
+                env["RUNPOD_API_KEY"] = api_key
+        return env
+
+    def _deploy_with_datacenter_fallback(
+        self,
+        *,
+        pod_name: str,
+        offer: GpuOffer,
+        explicit_datacenter: str | None,
+        net_vol_id: str | None,
+        sunshine_user: str | None = None,
+        sunshine_pass: str | None = None,
+    ) -> PodInfo:
+        """Try explicit datacenter or iterate through allowed EU datacenters if one has no stock."""
+        if explicit_datacenter:
+            candidates: list[str | None] = [explicit_datacenter]
+        elif self.config.provider.allowed_datacenters:
+            candidates = [*self.config.provider.allowed_datacenters, None]
+        else:
+            candidates = [None]
+
+        env = self._build_env(sunshine_user=sunshine_user, sunshine_pass=sunshine_pass)
+        last_exc: Exception | None = None
+        for dc in candidates:
+            label = dc or "auto"
+            self.log(f"Deploying ephemeral pod {pod_name} on {offer.display_name} ({label})...")
+            spec = PodLaunchSpec(
+                name=pod_name,
+                gpu_id=offer.gpu_id,
+                docker_image=self.config.provider.docker_image,
+                cloud_type=self.config.provider.cloud_type,
+                container_disk_gb=self.config.storage.container_disk_gb,
+                ephemeral_volume_gb=self.config.storage.ephemeral_volume_gb,
+                network_volume_id=net_vol_id,
+                datacenter_id=dc,
+                env=env,
+            )
+            try:
+                return self.provider.create_pod(spec)
+            except Exception as exc:
+                last_exc = exc
+                self.log(f"Datacenter {label} kullanılamadı ({exc}); sıradaki bölge deneniyor...")
+                continue
+
+        raise RuntimeError(f"Hiçbir bölgede pod başlatılamadı: {last_exc}") from last_exc
+
+    def _wait_for_pod_network(self, pod_id: str, timeout_sec: int = 300) -> PodInfo:
+        deadline = time.monotonic() + max(5, timeout_sec)
+        last_pod: PodInfo | None = None
+        while time.monotonic() < deadline:
+            pod = self.provider.get_pod(pod_id)
+            if pod is not None:
+                last_pod = pod
+                if pod.status.upper() in TERMINATED_STATUSES:
+                    raise RuntimeError(f"Pod {pod_id} beklenmedik şekilde kapandı (status={pod.status})")
+                if pod.status.upper() == "RUNNING" and pod.public_ip and pod.ssh_port:
+                    return pod
+            self.sleep_fn(4.0)
+        raise TimeoutError(
+            f"Pod {pod_id} did not expose public IP/SSH port within {timeout_sec}s (last={last_pod})"
+        )
+
+    def _detect_tailscale_ip(self, transport: RemoteTransport) -> str | None:
+        res = transport.run("cat /tmp/runpod_now_tailscale_ip 2>/dev/null || true", timeout_sec=10)
+        for line in res.stdout.splitlines():
+            candidate = line.strip()
+            if candidate.startswith("100."):
+                return candidate
+        if not self.config.provider.resolved_tailscale_key():
+            return None
+        for _ in range(7):
+            self.sleep_fn(2.0)
+            res = transport.run(
+                "cat /tmp/runpod_now_tailscale_ip 2>/dev/null; "
+                "[ -f /tmp/runpod_now_tailscale_done ] && echo DONE || true",
+                timeout_sec=10,
+            )
+            done = False
+            for line in res.stdout.splitlines():
+                candidate = line.strip()
+                if candidate.startswith("100."):
+                    return candidate
+                if candidate == "DONE":
+                    done = True
+            if done:
+                break
+        return None
+
+    def _hydrate_remote(self, transport: RemoteTransport) -> str | None:
+        latest = self.vault.get_latest()
+        if latest is None:
+            self.log("Yerel kasada önceki save bulunamadı; temiz kayıt profiliyle başlanıyor.")
+            return None
+
+        manifest, archive_path = latest
+        self.log(f"Yerel save yükleniyor: {manifest.snapshot_id} ({manifest.size_bytes} bayt)...")
+        transport.run("mkdir -p /workspace/saves_staging")
+        transport.upload_file(archive_path, REMOTE_HYDRATE_ARCHIVE)
+
+        cmd_parts = [
+            "python3",
+            "-m",
+            "runpod_now.agent.save_agent",
+            "hydrate",
+            "--archive",
+            REMOTE_HYDRATE_ARCHIVE,
+            "--sha256",
+            manifest.sha256,
+        ]
+        if self.config.saves.sync_steam_config:
+            cmd_parts.append("--sync-steam-config")
+
+        quoted_cmd = "PYTHONPATH=/opt/runpod_now " + " ".join(shlex.quote(p) for p in cmd_parts)
+        res = transport.run(quoted_cmd, timeout_sec=180)
+        if res.exit_code != 0:
+            raise RuntimeError(f"Remote save hydration failed (exit={res.exit_code}): {res.stderr or res.stdout}")
+        return manifest.snapshot_id
+
+    def _backup_from_remote(
+        self,
+        transport: RemoteTransport,
+        pod_id: str,
+        *,
+        graceful_shutdown: bool,
+        note: str,
+    ) -> SyncManifest:
+        cmd_parts = [
+            "python3",
+            "-m",
+            "runpod_now.agent.save_agent",
+            "backup",
+            "--output",
+            REMOTE_BACKUP_ARCHIVE,
+            "--steam-wait-sec",
+            str(self.config.saves.steam_cloud_wait_sec),
+        ]
+        if graceful_shutdown:
+            cmd_parts.append("--graceful-shutdown")
+        if self.config.saves.sync_steam_config:
+            cmd_parts.append("--sync-steam-config")
+        for extra in self.config.saves.extra_remote_paths:
+            cmd_parts.extend(["--extra-path", extra])
+
+        self.log("Uzaktan save yedeği alınıyor (Ludusavi + Steam Cloud kontrolü)...")
+        quoted_cmd = "PYTHONPATH=/opt/runpod_now " + " ".join(shlex.quote(p) for p in cmd_parts)
+        res = transport.run(quoted_cmd, timeout_sec=300)
+        if res.exit_code != 0:
+            raise RuntimeError(f"Remote save backup failed (exit={res.exit_code}): {res.stderr or res.stdout}")
+
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+        remote_sha = str(payload["sha256"])
+        file_count = int(payload.get("file_count", 0))
+        steam_synced = bool(payload.get("steam_cloud_synced", False))
+        games = list(payload.get("ludusavi_games") or [])
+
+        with tempfile.TemporaryDirectory(prefix="runpod_now_dl_") as tmp:
+            local_tmp = Path(tmp) / "snapshot.tar.gz"
+            self.log("Save paketi yerel bilgisayara indiriliyor ve SHA-256 doğrulanıyor...")
+            transport.download_file(REMOTE_BACKUP_ARCHIVE, local_tmp)
+            manifest, _ = self.vault.commit_snapshot(
+                local_tmp,
+                expected_sha256=remote_sha,
+                file_count=file_count,
+                source_pod_id=pod_id,
+                steam_cloud_synced=steam_synced,
+                ludusavi_games=games,
+                note=note,
+            )
+        return manifest
+
+    def up(
+        self,
+        *,
+        gpu_override: str | None = None,
+        datacenter: str | None = None,
+        auto_launch_moonlight: bool | None = None,
+    ) -> UpResult:
+        """Provision ephemeral GPU pod, hydrate saves, and optionally launch Moonlight."""
+        with self._op_lock:
+            existing = self.reconcile_active_session()
+            if existing is not None and existing.active:
+                raise RuntimeError(
+                    f"Aktif oturum zaten mevcut (pod={existing.pod.pod_id}). Önce oturumu kapatın."
+                )
+
+            self.validate_preflight()
+
+            provider = self.provider
+            if isinstance(provider, RunPodProvider):
+                offer = provider.select_best_gpu(
+                    preferences=self.config.provider.gpu_preferences,
+                    max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
+                    min_vram_gb=self.config.provider.min_vram_gb,
+                    cloud_type=self.config.provider.cloud_type,
+                    gpu_override=gpu_override,
+                )
+            else:
+                offers = provider.list_gpu_offers(self.config.provider.cloud_type)
+                if not offers:
+                    raise RuntimeError("No GPU offers available from provider")
+                try:
+                    offer = select_best_gpu_from_offers(
+                        offers,
+                        preferences=self.config.provider.gpu_preferences,
+                        max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
+                        min_vram_gb=self.config.provider.min_vram_gb,
+                        cloud_type=self.config.provider.cloud_type,
+                        gpu_override=gpu_override,
+                    )
+                except (RuntimeError, ValueError):
+                    if gpu_override:
+                        raise
+                    offer = offers[0]
+
+            session_id = uuid.uuid4().hex[:10]
+            pod_name = f"runpod-now-{session_id}"
+            sunshine_user = "gamer"
+            sunshine_pass = secrets.token_urlsafe(9)
+            net_vol_id = (
+                self.config.storage.network_volume_id
+                if self.config.storage.mode == StorageMode.NETWORK_VOLUME
+                else None
+            )
+
+            pod = self._deploy_with_datacenter_fallback(
+                pod_name=pod_name,
+                offer=offer,
+                explicit_datacenter=datacenter,
+                net_vol_id=net_vol_id,
+                sunshine_user=sunshine_user,
+                sunshine_pass=sunshine_pass,
+            )
+            if not pod.hourly_price_usd:
+                pod.hourly_price_usd = offer.price_for(self.config.provider.cloud_type) or 0.0
+            if not pod.gpu_name:
+                pod.gpu_name = offer.display_name
+
+            session = SessionRecord(
+                session_id=session_id,
+                pod=pod,
+                active=True,
+                metadata={
+                    "sunshine_user": sunshine_user,
+                    "sunshine_password": sunshine_pass,
+                },
+            )
+            self.state.set_active(session)
+
+            try:
+                self.log(f"Pod {pod.pod_id} ağ ve SSH portlarının açılması bekleniyor...")
+                pod = self._wait_for_pod_network(pod.pod_id, timeout_sec=self.config.ssh.ready_timeout_sec)
+                if not pod.hourly_price_usd:
+                    pod.hourly_price_usd = offer.price_for(self.config.provider.cloud_type) or 0.0
+                if not pod.gpu_name:
+                    pod.gpu_name = offer.display_name
+                session.pod = pod
+                self.state.set_active(session)
+
+                transport = self.transport_factory(pod, self.config)
+                try:
+                    self.log(f"SSH bağlantısı kuruluyor ({pod.public_ip}:{pod.ssh_port})...")
+                    transport.wait_ready(timeout_sec=self.config.ssh.ready_timeout_sec)
+                    ts_ip = self._detect_tailscale_ip(transport)
+                    if ts_ip:
+                        pod.tailscale_ip = ts_ip
+                        self.log(f"Tailscale doğrudan IP algılandı: {ts_ip}")
+                    hydrated_id = self._hydrate_remote(transport)
+                finally:
+                    transport.close()
+            except Exception as exc:
+                self.log(f"Kurulum hatası ({exc}); yarım kalan pod {pod.pod_id} fatura yazmaması için siliniyor...")
+                try:
+                    provider.terminate_pod(pod.pod_id)
+                except Exception:
+                    pass
+                session.active = False
+                session.ended_at = datetime.now(timezone.utc)
+                session.metadata["end_reason"] = f"boot_failed: {exc}"
+                self.state.archive_active(session)
+                raise
+
+            session.pod = pod
+            session.last_snapshot_id = hydrated_id
+            self.state.set_active(session)
+
+            moonlight_host = pod.moonlight_endpoint()
+            moonlight_web_ui = pod.sunshine_web_url()
+
+            should_launch = (
+                self.config.moonlight.auto_launch if auto_launch_moonlight is None else auto_launch_moonlight
+            )
+            launched = False
+            msg = "Otomatik başlatma kapalı."
+            if should_launch and moonlight_host:
+                launched, msg = self.moonlight_launcher(moonlight_host, self.config.moonlight)
+
+            return UpResult(
+                session=session,
+                hydrated_snapshot_id=hydrated_id,
+                moonlight_host=moonlight_host,
+                moonlight_web_ui=moonlight_web_ui,
+                moonlight_launched=launched,
+                moonlight_message=msg,
+            )
+
+    def sync_checkpoint(self, note: str = "manual-checkpoint") -> SyncManifest:
+        """Pull an incremental save snapshot from the currently running pod without closing the game."""
+        with self._op_lock:
+            session = self.reconcile_active_session()
+            if session is None:
+                raise RuntimeError("Aktif oyun oturumu bulunamadı.")
+            transport = self.transport_factory(session.pod, self.config)
+            try:
+                manifest = self._backup_from_remote(
+                    transport,
+                    session.pod.pod_id,
+                    graceful_shutdown=False,
+                    note=note,
+                )
+            finally:
+                transport.close()
+
+            session.last_snapshot_id = manifest.snapshot_id
+            self.state.set_active(session)
+            return manifest
+
+    def down(
+        self,
+        *,
+        skip_backup: bool = False,
+        force_terminate: bool = False,
+    ) -> DownResult:
+        """Gracefully close Steam, verify & save game data locally, then terminate the ephemeral pod."""
+        with self._op_lock:
+            raw_active = self.state.get_active()
+            if raw_active is None:
+                raise RuntimeError("Aktif oyun oturumu bulunamadı.")
+
+            session = self.reconcile_active_session()
+            if session is None:
+                # Pod was already terminated remotely (e.g. by idle watchdog)
+                now = datetime.now(timezone.utc)
+                return DownResult(
+                    session=raw_active,
+                    saved_manifest=None,
+                    pod_terminated=True,
+                    duration_minutes=round(raw_active.current_duration_minutes(now), 2),
+                    estimated_cost_usd=raw_active.current_estimated_cost(now),
+                )
+
+            saved_manifest: SyncManifest | None = None
+            if not skip_backup:
+                transport = self.transport_factory(session.pod, self.config)
+                try:
+                    saved_manifest = self._backup_from_remote(
+                        transport,
+                        session.pod.pod_id,
+                        graceful_shutdown=True,
+                        note="session-shutdown",
+                    )
+                except Exception as exc:
+                    if not force_terminate:
+                        raise RuntimeError(
+                            f"Backup failed; pod {session.pod.pod_id} was NOT terminated to protect saves. "
+                            f"Retry or pass --force-terminate. Cause: {exc}"
+                        ) from exc
+                    self.log(f"UYARI: Yedekleme başarısız ({exc}); --force-terminate ile devam ediliyor.")
+                finally:
+                    transport.close()
+
+            self.log(f"Ephemeral pod {session.pod.pod_id} sonlandırılıyor...")
+            terminated = self.provider.terminate_pod(session.pod.pod_id)
+
+            now = datetime.now(timezone.utc)
+            session.ended_at = now
+            session.active = False
+            if saved_manifest:
+                session.last_snapshot_id = saved_manifest.snapshot_id
+            duration = session.current_duration_minutes(now)
+            cost = session.current_estimated_cost(now)
+            session.estimated_cost_usd = cost
+            session.metadata["end_reason"] = "user_shutdown"
+            self.state.archive_active(session)
+
+            return DownResult(
+                session=session,
+                saved_manifest=saved_manifest,
+                pod_terminated=terminated,
+                duration_minutes=round(duration, 2),
+                estimated_cost_usd=cost,
+            )
+
+    def find_orphan_pods(self, *, include_active: bool = False) -> list[PodInfo]:
+        """Find any running `runpod-now-*` pods on RunPod so none are left burning money."""
+        active = self.state.get_active()
+        active_pod_id = (
+            active.pod.pod_id if (not include_active and active is not None and active.active) else None
+        )
+        pods = self.provider.list_pods()
+        return [
+            p
+            for p in pods
+            if p.name.startswith("runpod-now-")
+            and p.status.upper() not in TERMINATED_STATUSES
+            and p.pod_id != active_pod_id
+        ]

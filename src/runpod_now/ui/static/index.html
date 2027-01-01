@@ -1,0 +1,754 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>runpod_now · Bulut Oyun Başlatıcısı</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- SIDEBAR -->
+    <aside class="sidebar" id="appSidebar" aria-label="Ana gezinme">
+      <div class="brand-bar">
+        <div class="brand-lockup">
+          <svg class="brand-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <path d="M4 7.5L14 2.5L24 7.5V20.5L14 25.5L4 20.5V7.5Z" stroke="currentColor" stroke-width="1.8" />
+            <path d="M11.5 9.5L18.5 14L11.5 18.5V9.5Z" fill="currentColor" />
+          </svg>
+          <div>
+            <span class="brand-name">runpod_now</span>
+            <span class="brand-scope" id="platformScope">Ephemeral Cloud Rig</span>
+          </div>
+        </div>
+        <button type="button" class="icon-btn mobile-only" id="btnCloseMenu" aria-label="Menüyü kapat">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <p class="nav-group-title">Oyun ve Yayın</p>
+      <ul class="nav-list">
+        <li>
+          <button type="button" class="nav-link" data-route="library" aria-current="page">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/>
+              <rect x="3" y="15" width="7" height="5" rx="1.5"/><rect x="14" y="15" width="7" height="5" rx="1.5"/>
+            </svg>
+            <span>Oyun Kütüphanesi</span>
+            <span class="nav-count" id="navLibraryCount">0</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-link" data-route="rig">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h4M6 13h2M15 11l3 2-3 2v-4Z"/>
+            </svg>
+            <span>Rig ve Yayın</span>
+            <span class="nav-live-dot" id="navLiveDot" style="display:none;" aria-label="Canlı oturum aktif"></span>
+          </button>
+        </li>
+      </ul>
+
+      <p class="nav-group-title">Altyapı ve Veriler</p>
+      <ul class="nav-list">
+        <li>
+          <button type="button" class="nav-link" data-route="gpus">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="6" width="16" height="12" rx="2"/><path d="M8 6V4M12 6V4M16 6V4M8 20v-2M12 20v-2M16 20v-2"/>
+            </svg>
+            <span>GPU Marketi</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-link" data-route="saves">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+            </svg>
+            <span>Save Kasası ve Maliyet</span>
+            <span class="nav-count" id="navSavesCount">0</span>
+          </button>
+        </li>
+      </ul>
+
+      <p class="nav-group-title">Sistem</p>
+      <ul class="nav-list">
+        <li>
+          <button type="button" class="nav-link" data-route="settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+            </svg>
+            <span>Ayarlar</span>
+          </button>
+        </li>
+      </ul>
+
+      <!-- Persistent Rig Telemetry Dock -->
+      <div class="rig-dock" aria-live="polite">
+        <div class="rig-dock-head">
+          <span class="rig-dock-title" id="dockTitle">Sunucu Kapalı</span>
+          <span class="pill" id="dockBadge">$0/saat</span>
+        </div>
+        <div class="rig-dock-metrics">
+          <span class="timer-digits" id="dockTimer">00:00:00</span>
+          <span class="rig-dock-cost num" id="dockCost">$0.0000</span>
+        </div>
+        <div class="rig-dock-actions" id="dockActions">
+          <button type="button" class="btn btn-primary" id="btnDockQuickStart" data-action="dock-start">Rig Başlat</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- MAIN WORKSPACE -->
+    <div class="workspace-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn mobile-only" id="btnOpenMenu" aria-label="Menüyü aç">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          </button>
+
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+            </svg>
+            <label for="globalSearch" class="sr-only">Oyun, GPU veya save ara</label>
+            <input type="search" id="globalSearch" class="search-input" placeholder="Oyun, GPU veya save ara..." autocomplete="off" />
+            <kbd class="search-kbd" aria-hidden="true">/</kbd>
+          </div>
+
+          <div class="readiness-strip" id="readinessStrip" aria-label="Sistem hazırlık durumu"></div>
+        </div>
+
+        <div class="topbar-switcher">
+          <label for="globalStreamPreset" class="sr-only">Yayın kalitesi ön ayarı</label>
+          <select id="globalStreamPreset" class="preset-select" title="Moonlight yayın kalitesi">
+            <option value="1920x1080@60">1080p · 60 FPS</option>
+            <option value="1920x1080@120">1080p · 120 FPS</option>
+            <option value="2560x1440@60">1440p · 60 FPS</option>
+            <option value="2560x1440@120">1440p · 120 FPS</option>
+            <option value="3840x2160@60">4K · 60 FPS</option>
+          </select>
+        </div>
+      </header>
+
+      <main class="canvas" id="mainCanvas">
+        <div id="globalErrorBox" class="inline-error" role="alert" style="display:none;"></div>
+
+        <!-- AUTO-BOOTSTRAP PROGRESS BAR (Embedded Moonlight / SSH setup) -->
+        <div id="bootstrapBanner" class="bootstrap-bar" role="status" aria-live="polite" style="display:none;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+            <span id="bootstrapText" style="font-size:13px; font-weight:500;">Yerleşik yayın motoru hazırlanıyor...</span>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <button type="button" class="btn btn-sm" id="btnRetryBootstrap" style="display:none;">Tekrar Dene</button>
+              <span id="bootstrapPct" class="num panel-meta">0%</span>
+            </div>
+          </div>
+          <div class="bootstrap-track" id="bootstrapTrack">
+            <div class="bootstrap-fill" id="bootstrapFill" style="width:5%;"></div>
+          </div>
+        </div>
+
+        <!-- SINGLE SEMANTIC SCREEN HEADER (One h1 per document) -->
+        <div class="title-row">
+          <div>
+            <h1 id="screenHeading">Oyun Kütüphanesi</h1>
+            <p class="title-sub" id="screenSubline">Son kaydınız otomatik yüklenir · Geçici NVMe disk modu ($0/ay sabit depolama)</p>
+          </div>
+          <div class="title-actions" id="headerActionsLibrary">
+            <button type="button" class="btn" id="btnOpenAddGame">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              <span>Oyun Ekle</span>
+            </button>
+            <button type="button" class="btn btn-primary" id="btnQuickSteam">
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+              <span>Steam Big Picture Başlat</span>
+            </button>
+          </div>
+          <div class="title-actions" id="headerActionsRig" style="display:none;">
+            <button type="button" class="btn" id="btnRefreshRemote">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              <span>RunPod Durumunu Doğrula</span>
+            </button>
+          </div>
+          <div class="title-actions" id="headerActionsGpus" style="display:none;">
+            <button type="button" class="btn" id="btnReloadGpus">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              <span>Fiyatları Yenile</span>
+            </button>
+          </div>
+          <div class="title-actions" id="headerActionsSaves" style="display:none;">
+            <button type="button" class="btn" id="btnScanOrphans">Açık Pod Denetimi Yap</button>
+          </div>
+          <div class="title-actions" id="headerActionsSettings" style="display:none;">
+            <button type="button" class="btn btn-primary" id="btnSaveSettingsTop">Ayarları Kaydet</button>
+          </div>
+        </div>
+
+        <!-- VIEW 1: GAME LIBRARY (GeForce NOW Shelf) -->
+        <section id="view-library" class="view-pane active" aria-labelledby="screenHeading">
+          <!-- ZERO-SETUP IN-APP ONBOARDING (Shown only until RunPod API key & image are saved) -->
+          <div id="onboardingCard" class="onboard-card" style="display:none;">
+            <div class="panel-head" style="margin-bottom:10px;">
+              <div>
+                <h2>Bulut Hesabınızı Bağlayın</h2>
+                <p class="panel-meta" style="margin-top:2px;">SSH anahtarınız ve yerleşik Moonlight yayın motoru uygulama tarafından otomatik yönetilir. Sadece RunPod bilgilerinizi girin.</p>
+              </div>
+              <span class="pill warn">Tek Seferlik Kurulum</span>
+            </div>
+            <form id="quickOnboardForm" class="form-grid-2">
+              <div class="field">
+                <label for="onboardApiKey">RunPod API Anahtarı</label>
+                <input type="password" id="onboardApiKey" class="input" autocomplete="off" placeholder="rpa_..." />
+              </div>
+              <div class="field">
+                <label for="onboardDockerImage">Streaming Docker İmajı</label>
+                <div class="joined-group">
+                  <input type="text" id="onboardDockerImage" class="input" placeholder="ghcr.io/mertcanureten/runpod-now:latest" />
+                  <button type="submit" class="btn btn-primary">Kaydet ve Hazırla</button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <!-- Active / Provisioning Pipeline Banner inside Library -->
+          <div id="libraryLiveBanner" class="pipeline-banner" style="display:none;">
+            <div class="pipeline-top">
+              <div class="pipeline-title-group">
+                <span class="pill pos" id="libBannerStatus">CANLI</span>
+                <strong id="libBannerTitle">GPU Sunucusu Hazırlanıyor</strong>
+                <span class="panel-meta" id="libBannerMeta"></span>
+              </div>
+              <div class="title-actions" id="libBannerActions"></div>
+            </div>
+            <div class="pipeline-track" id="libPipelineTrack"></div>
+          </div>
+
+          <div class="underline-tabs" role="tablist" aria-label="Kütüphane filtresi">
+            <button type="button" class="tab-btn" role="tab" aria-selected="true" data-lib-filter="all">Tüm Oyunlar</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-lib-filter="pinned">Sabitlenenler</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-lib-filter="saved">Yerel Kaydı Olanlar</button>
+          </div>
+
+          <div class="games-grid" id="gamesGrid"></div>
+        </section>
+
+        <!-- VIEW 2: RIG & STREAM CONTROL -->
+        <section id="view-rig" class="view-pane" aria-labelledby="screenHeading">
+
+          <div class="kpis" aria-label="Oturum göstergeleri">
+            <div class="kpi">
+              <div class="kpi-label">Oturum durumu</div>
+              <div class="kpi-value" id="kpiRigState">Hazır</div>
+              <div class="kpi-sub" id="kpiRigGpu">Aktif kiralama yok</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Geçen süre</div>
+              <div class="kpi-value timer-digits" id="kpiRigDuration">00:00:00</div>
+              <div class="kpi-sub" id="kpiRigIdle">Boşta kapanma: 15 dk</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Anlık oturum maliyeti</div>
+              <div class="kpi-value accent-data num" id="kpiRigCost">$0.0000</div>
+              <div class="kpi-sub num" id="kpiRigRate">$0.000 / saat</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Aktif save paketi</div>
+              <div class="kpi-value" style="font-size:18px;" id="kpiRigSave">Temiz profil</div>
+              <div class="kpi-sub" id="kpiRigCheckpoint">Oto-kayıt: her 10 dk</div>
+            </div>
+          </div>
+
+          <div class="pipeline-banner">
+            <div class="pipeline-top">
+              <div class="pipeline-title-group">
+                <h2 style="font-size:15px; font-weight:600;">Oturum Yaşam Döngüsü</h2>
+                <span class="panel-meta" id="rigStageCaption">Beklemede · Başlatıldığında 5 aşama otomatik yürütülür</span>
+              </div>
+            </div>
+            <div class="pipeline-track" id="rigPipelineTrack"></div>
+          </div>
+
+          <div class="split-grid">
+            <!-- Left Panel: Either Launch Form (Idle) or Live Connection Controls (Active) -->
+            <div class="panel" id="rigControlPanel">
+              <div id="rigIdleForm">
+                <div class="panel-head">
+                  <h2>Yeni Bulut Rig Başlat</h2>
+                  <span class="pill pos" id="rigBudgetPill">Tavan $0.55/saat</span>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="rigGpuSelect">Tercih Edilen GPU</label>
+                    <select id="rigGpuSelect" class="input">
+                      <option value="">Otomatik (En İyi Fiyat ve Tercih Sırası)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="rigDcSelect">Avrupa Veri Merkezi</label>
+                    <select id="rigDcSelect" class="input">
+                      <option value="">Otomatik EU Yedekli (Önerilen)</option>
+                      <option value="EU-RO-1">EU-RO-1 (Romanya · En Düşük TR Ping)</option>
+                      <option value="EU-CZ-1">EU-CZ-1 (Çekya)</option>
+                      <option value="EU-NL-1">EU-NL-1 (Hollanda)</option>
+                      <option value="EU-FR-1">EU-FR-1 (Fransa)</option>
+                      <option value="EU-SE-1">EU-SE-1 (İsveç)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label>Hedef Başlangıç Ortamı</label>
+                  <div class="segmented" role="group" aria-label="Başlangıç uygulaması">
+                    <button type="button" data-launch-app="Steam" aria-pressed="true">Steam Big Picture</button>
+                    <button type="button" data-launch-app="Desktop" aria-pressed="false">Masaüstü (X11)</button>
+                  </div>
+                </div>
+
+                <div class="switch-row" style="margin-top:8px;">
+                  <div class="switch-copy">
+                    <div class="switch-title">Hazır olunca Moonlight istemcisini otomatik aç</div>
+                    <div class="switch-desc">Kayıt dosyaları yüklendikten hemen sonra akış başlar.</div>
+                  </div>
+                  <input type="checkbox" id="rigAutoMoonlight" class="switch" checked />
+                </div>
+
+                <div style="margin-top:16px; display:flex; justify-content:flex-end;">
+                  <button type="button" class="btn btn-primary" id="btnStartRigMain">
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+                    <span>Bulut Sunucuyu Başlat</span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="rigActiveControls" style="display:none;">
+                <div class="panel-head">
+                  <h2>Canlı Bağlantı ve Kayıt Yönetimi</h2>
+                  <span class="pill pos">NVENC Yayında</span>
+                </div>
+
+                <div class="field">
+                  <label>Moonlight Bağlantı Adresi</label>
+                  <div class="joined-group">
+                    <div class="joined-box"><code id="activeEndpointCode">-</code></div>
+                    <button type="button" class="btn" id="btnCopyEndpoint">Kopyala</button>
+                  </div>
+                  <span class="field-hint">İlk bağlantıda PIN eşleştirme yapın; eşleştirme sertifikanız sonraki oturumlarda otomatik geri yüklenir.</span>
+                </div>
+
+                <div class="field" id="sunshineCredsRow" style="display:none;">
+                  <label>Sunshine Web Paneli Girişi</label>
+                  <div class="joined-group">
+                    <div class="joined-box" style="gap:8px;">
+                      <span class="panel-meta">Kullanıcı:</span>
+                      <code id="activeSunshineUser">gamer</code>
+                      <span class="panel-meta" style="margin-left:8px;">Şifre:</span>
+                      <code id="activeSunshinePass">-</code>
+                    </div>
+                    <button type="button" class="btn" id="btnCopySunshinePass">Şifreyi Kopyala</button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="checkpointNoteInput">Ara Kayıt (Checkpoint) Notu</label>
+                  <div class="joined-group">
+                    <input type="text" id="checkpointNoteInput" class="input" placeholder="Örn: boss-oncesi" />
+                    <button type="button" class="btn" id="btnTakeCheckpoint">Ara Kayıt Al</button>
+                  </div>
+                </div>
+
+                <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:18px;">
+                  <button type="button" class="btn btn-primary" id="btnConnectMoonlight">
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+                    <span>Moonlight ile Bağlan</span>
+                  </button>
+                  <button type="button" class="btn" id="btnPairMoonlight">PIN Eşleştir</button>
+                  <a class="btn" id="linkSunshineWeb" href="#" target="_blank" rel="noopener" style="display:none;">Sunshine Web Paneli</a>
+                  <button type="button" class="btn btn-danger" id="btnShutdownRig">Kaydet ve Sunucuyu Kapat</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Panel: Live Console -->
+            <div class="panel console-panel">
+              <div class="panel-head">
+                <h2>Canlı Oturum Günlüğü</h2>
+                <span class="panel-meta" id="consoleStatusMeta">Beklemede</span>
+              </div>
+              <pre class="terminal-pre"><code id="terminalOutput">Henüz oturum işlemi başlatılmadı.</code></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: GPU MARKET -->
+        <section id="view-gpus" class="view-pane" aria-labelledby="screenHeading">
+
+          <div class="underline-tabs" role="tablist" aria-label="GPU filtresi">
+            <button type="button" class="tab-btn" role="tab" aria-selected="true" data-gpu-tab="budget">Bütçe ve VRAM Uygun</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-gpu-tab="preferred">Tercih Listem</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-gpu-tab="all">Tüm Katalog</button>
+          </div>
+
+          <div class="toolbar">
+            <span class="panel-meta" id="gpuCountLabel">0 GPU listeleniyor</span>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <label for="gpuSortSelect" class="panel-meta">Sıralama</label>
+              <select id="gpuSortSelect" class="preset-select">
+                <option value="price">Saatlik Ücret (Artan)</option>
+                <option value="vram">VRAM Kapasitesi (Azalan)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="panel" style="padding:0;">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ekran kartı modeli</th>
+                    <th class="n">VRAM</th>
+                    <th class="n">Community $/saat</th>
+                    <th class="n">Secure $/saat</th>
+                    <th class="n">30 saat/ay tahmini</th>
+                    <th>Stok</th>
+                    <th class="n">İşlem</th>
+                  </tr>
+                </thead>
+                <tbody id="gpuTableRows">
+                  <tr><td colspan="7" class="panel-meta" style="padding:22px;">Kataloğu çekmek için "Fiyatları Yenile" düğmesini kullanın.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: SAVE VAULT & ANALYTICS -->
+        <section id="view-saves" class="view-pane" aria-labelledby="screenHeading">
+
+          <div class="kpis" aria-label="Kayıt ve harcama özeti">
+            <div class="kpi">
+              <div class="kpi-label">Yerel kayıt paketleri</div>
+              <div class="kpi-value num" id="kpiVaultCount">0</div>
+              <div class="kpi-sub" id="kpiVaultLatest">Henüz kayıt alınmadı</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Toplam oyun süresi</div>
+              <div class="kpi-value num" id="kpiTotalMinutes">0 dk</div>
+              <div class="kpi-sub" id="kpiTotalSessions">0 tamamlanan oturum</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Toplam bulut harcaması</div>
+              <div class="kpi-value accent-data num" id="kpiTotalSpend">$0.0000</div>
+              <div class="kpi-sub">Sabit disk ücreti: $0.00 / ay</div>
+            </div>
+          </div>
+
+          <!-- Paired Per-Session Bar & Cumulative Line SVG Charts -->
+          <div class="equal-grid" style="margin-bottom:16px;">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Oturum Başına Maliyet ($)</h2>
+                <span class="panel-meta">Son oturumlar</span>
+              </div>
+              <div class="chart-box" id="chartPerSession"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Kümülatif Harcama ($)</h2>
+                <span class="panel-meta">Toplam birikimli</span>
+              </div>
+              <div class="chart-box" id="chartCumulative"></div>
+            </div>
+          </div>
+
+          <!-- Save Snapshots Table -->
+          <div class="panel" style="margin-bottom:16px;">
+            <div class="panel-head">
+              <h2>Yerel Save Snapshot Geçmişi</h2>
+              <code class="token-code" style="max-width:320px;" id="vaultDirCode">-</code>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Snapshot ID</th>
+                    <th>Tarih</th>
+                    <th>Algılanan oyunlar</th>
+                    <th class="n">Dosya</th>
+                    <th class="n">Boyut</th>
+                    <th>Bütünlük</th>
+                    <th>Not</th>
+                    <th class="n">İşlem</th>
+                  </tr>
+                </thead>
+                <tbody id="savesTableRows"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Orphan Guard Strip + Past Sessions Full-Width Table -->
+          <div class="panel" style="margin-bottom:16px;">
+            <div class="panel-head" style="margin-bottom:8px;">
+              <h2>Fatura Koruması · Açık Pod Denetimi</h2>
+              <span class="pill" id="orphanStatusPill">Kontrol edilmedi</span>
+            </div>
+            <div id="orphanBoxContent" class="panel-meta">
+              RunPod hesabınızda açık unutulmuş sunucu olup olmadığını doğrulamak için üstteki "Açık Pod Denetimi Yap" düğmesine tıklayın.
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Son Oturumlar</h2>
+              <span class="panel-meta">Son 20 kayıt</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>GPU ve Bölge</th>
+                    <th class="n">Süre</th>
+                    <th class="n">Maliyet</th>
+                    <th>Kapanış</th>
+                  </tr>
+                </thead>
+                <tbody id="historyTableRows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: TWO-COLUMN SETTINGS -->
+        <section id="view-settings" class="view-pane" aria-labelledby="screenHeading">
+
+          <form id="settingsForm" class="settings-wrap" novalidate>
+            <div class="settings-section">
+              <div class="settings-info">
+                <h2>RunPod ve Ağ Kimliği</h2>
+                <p>API anahtarınız yerel yapılandırma dosyasında tutulur ve tarayıcıya hiçbir zaman açık metin olarak gönderilmez.</p>
+                <div class="settings-summary">
+                  <div class="settings-summary-row">
+                    <span>Yapılandırma dosyası</span>
+                    <code class="token-code" id="cfgFileMeta">-</code>
+                  </div>
+                  <div>API Anahtarı: <strong id="cfgApiKeyMeta">Kontrol ediliyor</strong></div>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="field">
+                  <label for="cfgApiKey">RunPod API Anahtarı</label>
+                  <div class="joined-group">
+                    <input type="password" id="cfgApiKey" class="input" autocomplete="off" placeholder="Mevcut anahtarı korumak için boş bırakın (rpa_...)" />
+                    <button type="button" class="btn" id="btnVerifyApi">Bağlantıyı Doğrula</button>
+                  </div>
+                  <span class="field-hint" id="apiVerifyResult"></span>
+                </div>
+                <div class="field">
+                  <label for="cfgDockerImage">Streaming Docker İmajı</label>
+                  <input type="text" id="cfgDockerImage" class="input" placeholder="ghcr.io/mertcanureten/runpod-now:latest" />
+                  <span class="field-hint">Kendi GHCR veya Docker Hub adresinizi girin. Varsayılan şablonla pod başlatılmaz.</span>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="cfgCloudType">RunPod Bulut Tipi</label>
+                    <select id="cfgCloudType" class="input">
+                      <option value="COMMUNITY">COMMUNITY (Ekonomik)</option>
+                      <option value="SECURE">SECURE (Kurumsal Veri Merkezi)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="cfgTailscaleKey">Tailscale Auth Key (Opsiyonel)</label>
+                    <input type="password" id="cfgTailscaleKey" class="input" autocomplete="off" placeholder="tskey-auth-... (1:1 doğrudan UDP)" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="cfgDatacenters">Avrupa Veri Merkezleri (Öncelik Sırasıyla)</label>
+                  <input type="text" id="cfgDatacenters" class="input" placeholder="EU-RO-1, EU-CZ-1, EU-NL-1, EU-FR-1, EU-SE-1" />
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-info">
+                <h2>Donanım Bütçesi ve Geçici Disk</h2>
+                <p>Oyunlar geçici NVMe diske (/workspace) yüksek hızla indirilir; oturum kapandığında disk silinir ve aylık depolama faturası oluşmaz.</p>
+                <div class="settings-summary">
+                  <div>30 saatlik tavan maliyet: <strong class="num" id="cfgMonthlyEstimate">$16.50 / ay</strong></div>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="cfgMaxPrice">Maksimum Saatlik GPU Ücreti ($)</label>
+                    <input type="number" step="0.05" min="0.05" id="cfgMaxPrice" class="input num" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgMinVram">Minimum VRAM (GB)</label>
+                    <input type="number" min="8" step="2" id="cfgMinVram" class="input num" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="cfgEphemeralGb">Geçici Oyun Diski (/workspace GB)</label>
+                  <input type="number" min="40" step="10" id="cfgEphemeralGb" class="input num" />
+                  <span class="field-hint">Büyük AAA oyunlar (ör. Baldur's Gate 3) için en az 120 GB önerilir.</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-info">
+                <h2>Moonlight Yayın Kalitesi</h2>
+                <p>NVENC donanım kodlayıcı çözünürlüğü, kare hızı ve ağ bant genişliği hedefi.</p>
+                <div class="settings-summary">
+                  <div>Hedef bant genişliği: <strong class="num" id="cfgMbpsPreview">25.0 Mbps</strong></div>
+                </div>
+              </div>
+              <div class="panel">
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="cfgWidth">Genişlik (px)</label>
+                    <input type="number" id="cfgWidth" class="input num" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgHeight">Yükseklik (px)</label>
+                    <input type="number" id="cfgHeight" class="input num" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgFps">Kare Hızı (FPS)</label>
+                    <input type="number" id="cfgFps" class="input num" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgBitrate">Bitrate (Kbps)</label>
+                    <input type="number" step="1000" min="5000" id="cfgBitrate" class="input num" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-info">
+                <h2>Save Koruması ve Maliyet Güvenliği</h2>
+                <p>Oturum kapanırken önce Steam Cloud beklenir, ardından Ludusavi yedeği yerel kasaya çekilip SHA-256 doğrulandıktan sonra pod silinir.</p>
+              </div>
+              <div class="panel">
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="cfgIdleMin">Boşta Otomatik Kapanma (Dakika)</label>
+                    <input type="number" min="5" id="cfgIdleMin" class="input num" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgMaxSessionMin">Maksimum Oturum Süresi (Dakika)</label>
+                    <input type="number" min="30" id="cfgMaxSessionMin" class="input num" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="cfgCheckpointMin">Otomatik Ara Kayıt Aralığı (Dakika)</label>
+                  <input type="number" min="0" id="cfgCheckpointMin" class="input num" />
+                </div>
+                <div class="field">
+                  <label for="cfgExtraPaths">Ekstra Yedeklenecek Uzak Dizinler (Virgülle)</label>
+                  <input type="text" id="cfgExtraPaths" class="input" placeholder="/home/gamer/.config/heroic" />
+                </div>
+
+                <div style="margin-top:12px;">
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <div class="switch-title">Steam oturum bilgisini yerel kasada sakla</div>
+                      <div class="switch-desc">Yeni ephemeral pod açıldığında tekrar QR okutma ihtiyacını kaldırır.</div>
+                    </div>
+                    <input type="checkbox" id="cfgSyncSteam" class="switch" />
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <div class="switch-title">Bağlantı koptuğunda sunucu içi Watchdog pod'u kapatsın</div>
+                      <div class="switch-desc">İnternet kesilse bile boşta kalma süresi dolunca yedek alıp faturayı durdurur.</div>
+                    </div>
+                    <input type="checkbox" id="cfgSelfTerminate" class="switch" />
+                  </div>
+                </div>
+
+                <div style="margin-top:18px; display:flex; justify-content:flex-end;">
+                  <button type="submit" class="btn btn-primary">Ayarları Kaydet</button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ADD / EDIT GAME DIALOG -->
+  <dialog class="modal" id="gameDialog" aria-labelledby="dialogGameTitle">
+    <form id="gameForm" method="dialog">
+      <div class="panel-head">
+        <h2 id="dialogGameTitle">Kütüphaneye Oyun Ekle</h2>
+        <button type="button" class="icon-btn" id="btnCloseGameDialog" aria-label="Pencereyi kapat">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <input type="hidden" id="gameFormId" />
+      <div class="field">
+        <label for="gameFormTitle">Oyun veya Uygulama Adı</label>
+        <input type="text" id="gameFormTitle" class="input" required placeholder="Örn: Hades II" />
+      </div>
+      <div class="form-grid-2">
+        <div class="field">
+          <label for="gameFormAppId">Steam AppID (Opsiyonel · Kapak İçin)</label>
+          <input type="number" id="gameFormAppId" class="input num" placeholder="Örn: 1145350" />
+        </div>
+        <div class="field">
+          <label for="gameFormTarget">Moonlight Hedefi</label>
+          <select id="gameFormTarget" class="input">
+            <option value="Steam">Steam Big Picture</option>
+            <option value="Desktop">Masaüstü (X11)</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field">
+          <label for="gameFormGenre">Tür veya Proton Notu</label>
+          <input type="text" id="gameFormGenre" class="input" placeholder="Örn: Roguelike · Proton Platinum" />
+        </div>
+        <div class="field">
+          <label for="gameFormGb">Tahmini Kurulum Boyutu (GB)</label>
+          <input type="number" min="1" id="gameFormGb" class="input num" value="35" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="gameFormNotes">Notlar (Opsiyonel)</label>
+        <input type="text" id="gameFormNotes" class="input" placeholder="Örn: Proton Experimental, 1440p yüksek bitrate" />
+      </div>
+      <div class="switch-row" style="margin-top:10px;">
+        <div class="switch-copy">
+          <div class="switch-title">Kütüphanenin üst sırasına sabitle</div>
+        </div>
+        <input type="checkbox" id="gameFormPinned" class="switch" checked />
+      </div>
+      <div style="margin-top:18px; display:flex; justify-content:flex-end; gap:8px;">
+        <button type="button" class="btn" id="btnCancelGameDialog">Vazgeç</button>
+        <button type="submit" class="btn btn-primary">Kaydet</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- IN-APP CONFIRMATION DIALOG (Works natively in macOS WKWebView & Windows WebView2) -->
+  <dialog class="modal" id="confirmDialog" aria-labelledby="confirmDialogTitle">
+    <div class="panel-head" style="margin-bottom:10px;">
+      <h2 id="confirmDialogTitle">İşlemi Onayla</h2>
+    </div>
+    <p id="confirmDialogBody" style="color:var(--muted); font-size:13px; line-height:1.55;"></p>
+    <div style="margin-top:20px; display:flex; justify-content:flex-end; gap:8px;">
+      <button type="button" class="btn" id="btnConfirmCancel">Vazgeç</button>
+      <button type="button" class="btn btn-primary" id="btnConfirmAccept">Onayla</button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

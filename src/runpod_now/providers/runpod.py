@@ -1,0 +1,350 @@
+"""RunPod GraphQL API provider implementation."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+from runpod_now.models import CloudType, GpuOffer, PodInfo, PortMapping
+from runpod_now.providers.base import PodLaunchSpec
+
+RUNPOD_GRAPHQL_ENDPOINT = "https://api.runpod.io/graphql"
+
+QUERY_GPU_TYPES = """
+query GpuTypes {
+  gpuTypes {
+    id
+    displayName
+    memoryInGb
+    communityPrice
+    securePrice
+    communityCloud
+    secureCloud
+  }
+}
+"""
+
+MUTATION_DEPLOY_POD = """
+mutation DeployPod($input: PodFindAndDeployOnDemandInput!) {
+  podFindAndDeployOnDemand(input: $input) {
+    id
+    name
+    desiredStatus
+    costPerHr
+    machine {
+      gpuDisplayName
+      dataCenterId
+    }
+    runtime {
+      ports {
+        ip
+        isIpPublic
+        privatePort
+        publicPort
+        type
+      }
+    }
+  }
+}
+"""
+
+QUERY_GET_POD = """
+query GetPod($input: PodFilter!) {
+  pod(input: $input) {
+    id
+    name
+    desiredStatus
+    costPerHr
+    machine {
+      gpuDisplayName
+      dataCenterId
+    }
+    runtime {
+      ports {
+        ip
+        isIpPublic
+        privatePort
+        publicPort
+        type
+      }
+    }
+  }
+}
+"""
+
+QUERY_LIST_PODS = """
+query ListPods {
+  myself {
+    pods {
+      id
+      name
+      desiredStatus
+      costPerHr
+      machine {
+        gpuDisplayName
+        dataCenterId
+      }
+      runtime {
+        ports {
+          ip
+          isIpPublic
+          privatePort
+          publicPort
+          type
+        }
+      }
+    }
+  }
+}
+"""
+
+QUERY_MYSELF = """
+query VerifyAccount {
+  myself {
+    id
+    clientBalance
+  }
+}
+"""
+
+MUTATION_TERMINATE_POD = """
+mutation TerminatePod($input: PodTerminateInput!) {
+  podTerminate(input: $input)
+}
+"""
+
+
+class RunPodApiError(RuntimeError):
+    """Raised when RunPod GraphQL API returns an error."""
+
+
+def select_best_gpu_from_offers(
+    offers: list[GpuOffer],
+    *,
+    preferences: list[str],
+    max_hourly_price_usd: float,
+    min_vram_gb: int,
+    cloud_type: CloudType = CloudType.COMMUNITY,
+    gpu_override: str | None = None,
+) -> GpuOffer:
+    """Select the highest-priority available GPU within price and VRAM constraints."""
+    if gpu_override:
+        needle = gpu_override.strip().lower()
+        for offer in offers:
+            if needle in (offer.gpu_id.lower(), offer.display_name.lower()):
+                return offer
+        for offer in offers:
+            if needle in offer.display_name.lower() or needle in offer.gpu_id.lower():
+                return offer
+        raise ValueError(f"Requested GPU not found in RunPod catalog: {gpu_override}")
+
+    eligible: list[GpuOffer] = []
+    for offer in offers:
+        price = offer.price_for(cloud_type)
+        if not offer.available or price is None or price <= 0:
+            continue
+        if offer.vram_gb < min_vram_gb:
+            continue
+        if price > max_hourly_price_usd:
+            continue
+        eligible.append(offer)
+
+    if not eligible:
+        raise RuntimeError(
+            f"No available {cloud_type.value} GPUs found with VRAM >= {min_vram_gb}GB and price <= ${max_hourly_price_usd:.2f}/hr"
+        )
+
+    pref_order = {name.lower(): idx for idx, name in enumerate(preferences)}
+
+    def rank_key(o: GpuOffer) -> tuple[int, float]:
+        p_idx = pref_order.get(
+            o.display_name.lower(),
+            pref_order.get(o.gpu_id.lower(), len(pref_order)),
+        )
+        return (p_idx, o.price_for(cloud_type) or 999.0)
+
+    eligible.sort(key=rank_key)
+    return eligible[0]
+
+
+class RunPodProvider:
+    """RunPod GraphQL client supporting ephemeral disk gaming pods."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        endpoint: str = RUNPOD_GRAPHQL_ENDPOINT,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        if not api_key:
+            raise ValueError("RunPod API key is required (set RUNPOD_API_KEY or provider.api_key in config.yaml)")
+        self.api_key = api_key
+        self.endpoint = endpoint
+        self._client = http_client or httpx.Client(timeout=30.0)
+        self._owns_client = http_client is None
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _scrub(self, text: str) -> str:
+        return text.replace(self.api_key, "***") if self.api_key else text
+
+    def _graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            resp = self._client.post(
+                self.endpoint,
+                headers=headers,
+                json={"query": query, "variables": variables or {}},
+            )
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise RunPodApiError(f"RunPod HTTP error: {self._scrub(str(exc))}") from None
+        body = resp.json()
+        if body.get("errors"):
+            msgs = "; ".join(err.get("message", str(err)) for err in body["errors"])
+            raise RunPodApiError(f"RunPod API error: {self._scrub(msgs)}")
+        return body.get("data") or {}
+
+    @staticmethod
+    def _parse_pod(raw: dict[str, Any]) -> PodInfo:
+        machine = raw.get("machine") or {}
+        runtime = raw.get("runtime") or {}
+        raw_ports = runtime.get("ports") or []
+
+        ports: list[PortMapping] = []
+        public_ip: str | None = None
+        ssh_port: int | None = None
+
+        for p in raw_ports:
+            if not p.get("isIpPublic") or not p.get("ip") or not p.get("publicPort"):
+                continue
+            mapping = PortMapping(
+                private_port=int(p["privatePort"]),
+                public_port=int(p["publicPort"]),
+                ip=str(p["ip"]),
+                protocol=str(p.get("type") or "tcp").lower(),
+            )
+            ports.append(mapping)
+            if public_ip is None:
+                public_ip = mapping.ip
+            if mapping.private_port == 22 and mapping.protocol == "tcp":
+                ssh_port = mapping.public_port
+                public_ip = mapping.ip
+
+        return PodInfo(
+            pod_id=str(raw["id"]),
+            name=str(raw.get("name") or ""),
+            provider="runpod",
+            status=str(raw.get("desiredStatus") or "UNKNOWN"),
+            gpu_name=str(machine.get("gpuDisplayName") or ""),
+            hourly_price_usd=float(raw.get("costPerHr") or 0.0),
+            datacenter_id=machine.get("dataCenterId"),
+            public_ip=public_ip,
+            ssh_port=ssh_port,
+            ports=ports,
+        )
+
+    def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY) -> list[GpuOffer]:
+        data = self._graphql(QUERY_GPU_TYPES)
+        offers: list[GpuOffer] = []
+        for item in data.get("gpuTypes") or []:
+            is_avail = bool(item.get("communityCloud")) if cloud_type == CloudType.COMMUNITY else bool(
+                item.get("secureCloud")
+            )
+            offers.append(
+                GpuOffer(
+                    gpu_id=str(item["id"]),
+                    display_name=str(item.get("displayName") or item["id"]),
+                    vram_gb=int(item.get("memoryInGb") or 0),
+                    community_price_usd=(
+                        float(item["communityPrice"]) if item.get("communityPrice") is not None else None
+                    ),
+                    secure_price_usd=(
+                        float(item["securePrice"]) if item.get("securePrice") is not None else None
+                    ),
+                    available=is_avail,
+                )
+            )
+        return offers
+
+    def verify_credentials(self, cloud_type: CloudType = CloudType.COMMUNITY) -> dict[str, Any]:
+        """Verify API key validity and return account balance plus GPU availability summary."""
+        data = self._graphql(QUERY_MYSELF)
+        myself = data.get("myself") or {}
+        offers = self.list_gpu_offers(cloud_type=cloud_type)
+        avail_count = sum(1 for o in offers if o.available)
+        raw_balance = myself.get("clientBalance")
+        return {
+            "account_id": str(myself.get("id") or ""),
+            "balance_usd": float(raw_balance) if raw_balance is not None else None,
+            "available_gpus": avail_count,
+            "total_gpus": len(offers),
+        }
+
+    def select_best_gpu(
+        self,
+        *,
+        preferences: list[str],
+        max_hourly_price_usd: float,
+        min_vram_gb: int,
+        cloud_type: CloudType = CloudType.COMMUNITY,
+        gpu_override: str | None = None,
+    ) -> GpuOffer:
+        """Select the highest-priority available GPU within price and VRAM constraints."""
+        offers = self.list_gpu_offers(cloud_type=cloud_type)
+        return select_best_gpu_from_offers(
+            offers,
+            preferences=preferences,
+            max_hourly_price_usd=max_hourly_price_usd,
+            min_vram_gb=min_vram_gb,
+            cloud_type=cloud_type,
+            gpu_override=gpu_override,
+        )
+
+    def create_pod(self, spec: PodLaunchSpec) -> PodInfo:
+        env_list = [{"key": k, "value": str(v)} for k, v in spec.env.items()]
+        pod_input: dict[str, Any] = {
+            "cloudType": spec.cloud_type.value,
+            "gpuCount": 1,
+            "volumeInGb": spec.ephemeral_volume_gb,
+            "containerDiskInGb": spec.container_disk_gb,
+            "gpuTypeId": spec.gpu_id,
+            "name": spec.name,
+            "imageName": spec.docker_image,
+            "ports": spec.ports,
+            "volumeMountPath": "/workspace",
+            "env": env_list,
+        }
+        if spec.datacenter_id:
+            pod_input["dataCenterId"] = spec.datacenter_id
+        if spec.network_volume_id:
+            pod_input["networkVolumeId"] = spec.network_volume_id
+
+        data = self._graphql(MUTATION_DEPLOY_POD, {"input": pod_input})
+        raw_pod = data.get("podFindAndDeployOnDemand")
+        if not raw_pod:
+            raise RunPodApiError("RunPod did not return pod details after deploy")
+        return self._parse_pod(raw_pod)
+
+    def get_pod(self, pod_id: str) -> PodInfo | None:
+        data = self._graphql(QUERY_GET_POD, {"input": {"podId": pod_id}})
+        raw = data.get("pod")
+        if not raw:
+            return None
+        return self._parse_pod(raw)
+
+    def list_pods(self) -> list[PodInfo]:
+        data = self._graphql(QUERY_LIST_PODS)
+        pods = (data.get("myself") or {}).get("pods") or []
+        return [self._parse_pod(p) for p in pods]
+
+    def terminate_pod(self, pod_id: str) -> bool:
+        self._graphql(MUTATION_TERMINATE_POD, {"input": {"podId": pod_id}})
+        return True

@@ -1,0 +1,29 @@
+# Optional Wolf (Games on Whales) configuration template
+# Can be used if switching container base image to ghcr.io/games-on-whales/wolf
+hostname = "runpod-now"
+uuid = "runpod-now-wolf-node"
+
+[[profiles]]
+id = "gamer"
+name = "Gamer"
+
+[[profiles.apps]]
+title = "Steam Big Picture"
+start_virtual_compositor = true
+
+[profiles.apps.runner]
+type = "docker"
+name = "WolfSteam"
+image = "ghcr.io/games-on-whales/steam:edge"
+mounts = ["/workspace/steam:/home/retro/.local/share/Steam:rw"]
+env = ["RUN_SWAY=1", "PROTON_ENABLE_NVAPI=1"]
+devices = []
+ports = []
+base_create_json = """{
+  "HostConfig": {
+    "IpcMode": "host",
+    "CapAdd": ["NET_RAW", "MKNOD", "NET_ADMIN"],
+    "Privileged": false,
+    "DeviceCgroupRules": ["c 13:* rmw", "c 244:* rmw"]
+  }
+}"""
