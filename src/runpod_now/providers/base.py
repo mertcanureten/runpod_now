@@ -18,7 +18,7 @@ class PodLaunchSpec:
     ephemeral_volume_gb: int = 120
     network_volume_id: str | None = None
     datacenter_id: str | None = None
-    ports: str = "22/tcp,47984/tcp,47989/tcp,47990/tcp,48010/tcp,47998/udp,47999/udp,48000/udp,48010/udp"
+    ports: str = "22/tcp,47984/tcp,47989/tcp,47990/tcp,48010/tcp"
     env: dict[str, str] = field(default_factory=dict)
 
 

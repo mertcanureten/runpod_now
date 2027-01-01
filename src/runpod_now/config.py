@@ -102,7 +102,7 @@ class SshConfig(BaseModel):
     public_key_path: str | None = None
     username: str = "root"
     connect_timeout_sec: int = 15
-    ready_timeout_sec: int = 300
+    ready_timeout_sec: int = 420
 
     def resolve_private_key(self) -> Path | None:
         if self.private_key_path:

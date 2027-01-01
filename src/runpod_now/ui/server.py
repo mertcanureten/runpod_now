@@ -124,6 +124,11 @@ class DashboardController:
         self._last_error: str | None = None
         self._last_completed_at: str | None = None
         self._last_auto_checkpoint_at: str | None = None
+        self._balance_usd: float | None = None
+        self._current_spend_per_hr: float | None = None
+        self._balance_updated_at: str | None = None
+        self._balance_fetched_monotonic: float = 0.0
+        self._balance_fetching: bool = False
         self._bootstrap_running: bool = False
         self._bootstrap_percent: int = 100
         self._bootstrap_message: str = "Hazır"
@@ -134,6 +139,7 @@ class DashboardController:
         if enable_auto_bootstrap:
             self._run_instant_local_bootstrap()
             self.start_moonlight_bootstrap_if_needed()
+            self.refresh_account_balance(force=True)
 
         if enable_auto_checkpoint_loop:
             self._checkpoint_thread = threading.Thread(
@@ -365,6 +371,80 @@ class DashboardController:
             raise RuntimeError("Başka bir oturum işlemi devam ediyor.")
         return {"mode": "provision_and_stream", "started": True, "game_title": game_title}
 
+    def refresh_account_balance(self, *, force: bool = False, sync: bool = False) -> dict[str, Any]:
+        """Fetch live RunPod account balance & spend rate (cached for 30s unless forced)."""
+        cfg = self.load_cfg()
+        if not cfg.provider.resolved_api_key():
+            with self._lock:
+                self._balance_usd = None
+                self._current_spend_per_hr = None
+                self._balance_updated_at = None
+                return {
+                    "balance_usd": None,
+                    "current_spend_per_hr": None,
+                    "updated_at": None,
+                }
+
+        now_mono = time.monotonic()
+        with self._lock:
+            if not force and self._balance_fetched_monotonic > 0 and (now_mono - self._balance_fetched_monotonic) < 30.0:
+                return {
+                    "balance_usd": self._balance_usd,
+                    "current_spend_per_hr": self._current_spend_per_hr,
+                    "updated_at": self._balance_updated_at,
+                }
+            if self._balance_fetching and not sync:
+                return {
+                    "balance_usd": self._balance_usd,
+                    "current_spend_per_hr": self._current_spend_per_hr,
+                    "updated_at": self._balance_updated_at,
+                }
+            self._balance_fetching = True
+
+        def fetch() -> dict[str, Any]:
+            provider = None
+            try:
+                provider = self._make_provider(cfg)
+                bal_fn = getattr(provider, "get_account_balance", None)
+                if callable(bal_fn):
+                    info = bal_fn()
+                else:
+                    ver_fn = getattr(provider, "verify_credentials", None)
+                    info = ver_fn(cfg.provider.cloud_type) if callable(ver_fn) else {}
+                raw_bal = info.get("balance_usd")
+                raw_spend = info.get("current_spend_per_hr")
+                updated_at = datetime.now(timezone.utc).isoformat()
+                with self._lock:
+                    self._balance_usd = float(raw_bal) if raw_bal is not None else None
+                    self._current_spend_per_hr = float(raw_spend) if raw_spend is not None else 0.0
+                    self._balance_updated_at = updated_at
+                    self._balance_fetched_monotonic = time.monotonic()
+            except Exception:
+                pass
+            finally:
+                if provider is not None:
+                    close_fn = getattr(provider, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                with self._lock:
+                    self._balance_fetching = False
+            with self._lock:
+                return {
+                    "balance_usd": self._balance_usd,
+                    "current_spend_per_hr": self._current_spend_per_hr,
+                    "updated_at": self._balance_updated_at,
+                }
+
+        if sync:
+            return fetch()
+        threading.Thread(target=fetch, name="runpod-now-balance-fetch", daemon=True).start()
+        with self._lock:
+            return {
+                "balance_usd": self._balance_usd,
+                "current_spend_per_hr": self._current_spend_per_hr,
+                "updated_at": self._balance_updated_at,
+            }
+
     def get_overview(self, *, reconcile_remote: bool = False) -> dict[str, Any]:
         cfg = self.load_cfg()
         vault = SaveVault(cfg.saves.resolve_vault_dir(), max_snapshots=cfg.saves.max_snapshots)
@@ -374,6 +454,9 @@ class DashboardController:
                 self._make_manager(cfg).reconcile_active_session()
             except Exception:
                 pass
+            self.refresh_account_balance(force=True)
+        elif cfg.provider.resolved_api_key():
+            self.refresh_account_balance(force=False)
 
         doc = self.state_store.load()
         active = doc.active_session
@@ -418,6 +501,11 @@ class DashboardController:
         total_minutes = sum(s.current_duration_minutes() for s in doc.history)
 
         with self._lock:
+            account_info = {
+                "balance_usd": self._balance_usd,
+                "current_spend_per_hr": self._current_spend_per_hr,
+                "updated_at": self._balance_updated_at,
+            }
             stage = self._pipeline_stage
             if not self._job_running and self._last_error is None:
                 stage = "streaming" if active_payload else "idle"
@@ -495,6 +583,7 @@ class DashboardController:
                 "interval_minutes": cfg.safety.checkpoint_interval_minutes,
                 "last_run_at": last_auto,
             },
+            "account": account_info,
             "bootstrap": {
                 "running": self._bootstrap_running,
                 "percent": self._bootstrap_percent,
@@ -573,6 +662,7 @@ class DashboardController:
             self._last_error = None
             if not self._job_running and self._pipeline_stage == "error":
                 self._pipeline_stage = "idle"
+        self.refresh_account_balance(force=True)
         self.append_log(f"Ayarlar kaydedildi: {target}")
         return self.get_sanitized_config()
 
@@ -624,6 +714,7 @@ class DashboardController:
                 f"Oturum hazır! Pod={res.session.pod.pod_id}, Host={res.moonlight_host}, "
                 f"Save={res.hydrated_snapshot_id or 'yeni'}"
             )
+            self.refresh_account_balance(force=True)
 
         return self._run_background_job("session-up", "gpu_select", task)
 
@@ -653,6 +744,7 @@ class DashboardController:
             self.append_log(
                 f"Oturum kapatıldı (Süre={res.duration_minutes:.1f} dk, Maliyet=${res.estimated_cost_usd:.4f})"
             )
+            self.refresh_account_balance(force=True)
 
         return self._run_background_job("session-down", "save_backup", task)
 
@@ -718,6 +810,11 @@ class DashboardController:
             close_fn = getattr(provider, "close", None)
             if callable(close_fn):
                 close_fn()
+        if result.get("balance_usd") is not None:
+            with self._lock:
+                self._balance_usd = float(result["balance_usd"])
+                self._balance_updated_at = datetime.now(timezone.utc).isoformat()
+                self._balance_fetched_monotonic = time.monotonic()
         self.append_log(
             f"RunPod API doğrulandı ({result.get('available_gpus', 0)}/{result.get('total_gpus', 0)} GPU müsait)."
         )
@@ -889,6 +986,8 @@ def dispatch_http_request(
             if path == "/api/system/clear-error":
                 controller.clear_error()
                 return json_resp(HTTPStatus.OK, {"ok": True})
+            if path == "/api/account/refresh":
+                return json_resp(HTTPStatus.OK, controller.refresh_account_balance(force=True, sync=True))
             return json_resp(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
 
         return json_resp(HTTPStatus.METHOD_NOT_ALLOWED, {"error": f"Unsupported method: {method}"})

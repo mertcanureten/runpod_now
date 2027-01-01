@@ -39,12 +39,15 @@ mutation DeployPod($input: PodFindAndDeployOnDemandInput!) {
     id
     name
     desiredStatus
+    lastStatusChange
     costPerHr
     machine {
       gpuDisplayName
       dataCenterId
+      supportPublicIp
     }
     runtime {
+      uptimeInSeconds
       ports {
         ip
         isIpPublic
@@ -63,12 +66,15 @@ query GetPod($input: PodFilter!) {
     id
     name
     desiredStatus
+    lastStatusChange
     costPerHr
     machine {
       gpuDisplayName
       dataCenterId
+      supportPublicIp
     }
     runtime {
+      uptimeInSeconds
       ports {
         ip
         isIpPublic
@@ -88,12 +94,15 @@ query ListPods {
       id
       name
       desiredStatus
+      lastStatusChange
       costPerHr
       machine {
         gpuDisplayName
         dataCenterId
+        supportPublicIp
       }
       runtime {
+        uptimeInSeconds
         ports {
           ip
           isIpPublic
@@ -103,6 +112,16 @@ query ListPods {
         }
       }
     }
+  }
+}
+"""
+
+QUERY_ACCOUNT_BALANCE = """
+query AccountBalance {
+  myself {
+    id
+    clientBalance
+    currentSpendPerHr
   }
 }
 """
@@ -274,6 +293,9 @@ class RunPodProvider:
                 ssh_port = mapping.public_port
                 public_ip = mapping.ip
 
+        raw_uptime = runtime.get("uptimeInSeconds")
+        raw_support_pub = machine.get("supportPublicIp")
+
         return PodInfo(
             pod_id=str(raw["id"]),
             name=str(raw.get("name") or ""),
@@ -284,6 +306,9 @@ class RunPodProvider:
             datacenter_id=machine.get("dataCenterId"),
             public_ip=public_ip,
             ssh_port=ssh_port,
+            last_status_change=str(raw["lastStatusChange"]) if raw.get("lastStatusChange") else None,
+            uptime_seconds=int(raw_uptime) if raw_uptime is not None else None,
+            supports_public_ip=bool(raw_support_pub) if raw_support_pub is not None else None,
             ports=ports,
         )
 
@@ -332,6 +357,18 @@ class RunPodProvider:
                 )
             )
         return offers
+
+    def get_account_balance(self) -> dict[str, Any]:
+        """Fetch live RunPod account balance and active hourly burn rate."""
+        data = self._graphql(QUERY_ACCOUNT_BALANCE)
+        myself = data.get("myself") or {}
+        raw_balance = myself.get("clientBalance")
+        raw_spend = myself.get("currentSpendPerHr")
+        return {
+            "account_id": str(myself.get("id") or ""),
+            "balance_usd": float(raw_balance) if raw_balance is not None else None,
+            "current_spend_per_hr": float(raw_spend) if raw_spend is not None else 0.0,
+        }
 
     def verify_credentials(self, cloud_type: CloudType = CloudType.COMMUNITY) -> dict[str, Any]:
         """Verify API key validity and return account balance plus GPU availability summary."""

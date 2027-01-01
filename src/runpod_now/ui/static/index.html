@@ -444,6 +444,11 @@
               <div class="kpi-value accent-data num" id="kpiTotalSpend">$0.0000</div>
               <div class="kpi-sub">Sabit disk ücreti: $0.00 / ay</div>
             </div>
+            <div class="kpi">
+              <div class="kpi-label">RunPod bakiyesi</div>
+              <div class="kpi-value accent-data num" id="kpiAccountBalance">—</div>
+              <div class="kpi-sub num" id="kpiAccountSpend">Anlık harcama: $0.000/saat</div>
+            </div>
           </div>
 
           <!-- Paired Per-Session Bar & Cumulative Line SVG Charts -->
@@ -535,6 +540,7 @@
                     <code class="token-code" id="cfgFileMeta">-</code>
                   </div>
                   <div>API Anahtarı: <strong id="cfgApiKeyMeta">Kontrol ediliyor</strong></div>
+                  <div>RunPod Bakiyesi: <strong class="num" id="cfgBalanceMeta">—</strong></div>
                 </div>
               </div>
               <div class="panel">
@@ -560,8 +566,9 @@
                     </select>
                   </div>
                   <div class="field">
-                    <label for="cfgTailscaleKey">Tailscale Auth Key (Opsiyonel)</label>
-                    <input type="password" id="cfgTailscaleKey" class="input" autocomplete="off" placeholder="tskey-auth-... (1:1 doğrudan UDP)" />
+                    <label for="cfgTailscaleKey">Tailscale Auth Key (Önerilen · 1:1 UDP)</label>
+                    <input type="password" id="cfgTailscaleKey" class="input" autocomplete="off" placeholder="tskey-auth-..." />
+                    <span class="field-hint">RunPod yalnızca TCP port yönlendirir; düşük gecikmeli Moonlight UDP akışı için önerilir.</span>
                   </div>
                 </div>
                 <div class="field">

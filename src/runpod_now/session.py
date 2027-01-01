@@ -253,17 +253,35 @@ class SessionManager:
 
         raise RuntimeError(f"Hiçbir bölgede pod başlatılamadı: {last_exc}") from last_exc
 
-    def _wait_for_pod_network(self, pod_id: str, timeout_sec: int = 300) -> PodInfo:
+    def _wait_for_pod_network(self, pod_id: str, timeout_sec: int = 420) -> PodInfo:
         deadline = time.monotonic() + max(5, timeout_sec)
         last_pod: PodInfo | None = None
+        last_logged_status: str | None = None
         while time.monotonic() < deadline:
             pod = self.provider.get_pod(pod_id)
             if pod is not None:
                 last_pod = pod
+                if pod.last_status_change and pod.last_status_change != last_logged_status:
+                    last_logged_status = pod.last_status_change
+                    self.log(f"Pod {pod_id} durumu: {pod.last_status_change}")
+                    low_status = pod.last_status_change.lower()
+                    if any(tok in low_status for tok in ("exited", "oomkilled", "crashloop")):
+                        raise RuntimeError(f"Pod {pod_id} başlatılamadı: {pod.last_status_change}")
                 if pod.status.upper() in TERMINATED_STATUSES:
                     raise RuntimeError(f"Pod {pod_id} beklenmedik şekilde kapandı (status={pod.status})")
+                if pod.supports_public_ip is False:
+                    raise RuntimeError(f"Pod {pod_id} makinesi public IP desteklemiyor.")
                 if pod.status.upper() == "RUNNING" and pod.public_ip and pod.ssh_port:
                     return pod
+                if (
+                    pod.status.upper() == "RUNNING"
+                    and pod.uptime_seconds is not None
+                    and pod.uptime_seconds >= 30
+                    and (not pod.public_ip or not pod.ssh_port)
+                ):
+                    raise RuntimeError(
+                        f"Pod {pod_id} çalışıyor ({pod.uptime_seconds}s) ancak public IP/SSH portu atanmadı."
+                    )
             self.sleep_fn(4.0)
         raise TimeoutError(
             f"Pod {pod_id} did not expose public IP/SSH port within {timeout_sec}s (last={last_pod})"
@@ -485,9 +503,16 @@ class SessionManager:
             pod: PodInfo | None = None
             offer: GpuOffer | None = None
             chosen_cloud: CloudType = primary_cloud
+            session: SessionRecord | None = None
+            hydrated_id: str | None = None
             tried_labels: list[str] = []
-            last_deploy_err: Exception | None = None
+            last_err: Exception | None = None
+            boot_attempts = 0
+            max_boot_attempts = 2 if (not gpu_override and len(gpu_candidates) > 1) else 1
+
             for cand_offer, cand_cloud in gpu_candidates:
+                if boot_attempts >= max_boot_attempts:
+                    break
                 tried_labels.append(f"{cand_offer.display_name} ({cand_cloud.value})")
                 try:
                     pod = self._deploy_with_datacenter_fallback(
@@ -499,70 +524,88 @@ class SessionManager:
                         sunshine_user=sunshine_user,
                         sunshine_pass=sunshine_pass,
                     )
-                    offer = cand_offer
-                    chosen_cloud = cand_cloud
-                    break
                 except Exception as exc:
-                    last_deploy_err = exc
+                    last_err = exc
                     self.log(
                         f"GPU {cand_offer.display_name} ({cand_cloud.value}) başlatılamadı; "
                         "sıradaki stoktaki GPU deneniyor..."
                     )
                     continue
 
-            if pod is None or offer is None:
-                raise RuntimeError(
-                    f"Hiçbir GPU/bölgede pod başlatılamadı (denenen: {', '.join(tried_labels)}): {last_deploy_err}"
-                ) from last_deploy_err
-
-            if not pod.hourly_price_usd:
-                pod.hourly_price_usd = offer.price_for(chosen_cloud) or 0.0
-            if not pod.gpu_name:
-                pod.gpu_name = offer.display_name
-
-            session = SessionRecord(
-                session_id=session_id,
-                pod=pod,
-                active=True,
-                metadata={
-                    "sunshine_user": sunshine_user,
-                    "sunshine_password": sunshine_pass,
-                },
-            )
-            self.state.set_active(session)
-
-            try:
-                self.log(f"Pod {pod.pod_id} ağ ve SSH portlarının açılması bekleniyor...")
-                pod = self._wait_for_pod_network(pod.pod_id, timeout_sec=self.config.ssh.ready_timeout_sec)
+                boot_attempts += 1
+                offer = cand_offer
+                chosen_cloud = cand_cloud
                 if not pod.hourly_price_usd:
                     pod.hourly_price_usd = offer.price_for(chosen_cloud) or 0.0
                 if not pod.gpu_name:
                     pod.gpu_name = offer.display_name
-                session.pod = pod
+
+                session = SessionRecord(
+                    session_id=session_id,
+                    pod=pod,
+                    active=True,
+                    metadata={
+                        "sunshine_user": sunshine_user,
+                        "sunshine_password": sunshine_pass,
+                    },
+                )
                 self.state.set_active(session)
 
-                transport = self.transport_factory(pod, self.config)
                 try:
-                    self.log(f"SSH bağlantısı kuruluyor ({pod.public_ip}:{pod.ssh_port})...")
-                    transport.wait_ready(timeout_sec=self.config.ssh.ready_timeout_sec)
-                    ts_ip = self._detect_tailscale_ip(transport)
-                    if ts_ip:
-                        pod.tailscale_ip = ts_ip
-                        self.log(f"Tailscale doğrudan IP algılandı: {ts_ip}")
-                    hydrated_id = self._hydrate_remote(transport)
-                finally:
-                    transport.close()
-            except Exception as exc:
-                self.log(f"Kurulum hatası ({exc}); yarım kalan pod {pod.pod_id} fatura yazmaması için siliniyor...")
+                    self.log(f"Pod {pod.pod_id} ağ ve SSH portlarının açılması bekleniyor...")
+                    pod = self._wait_for_pod_network(pod.pod_id, timeout_sec=self.config.ssh.ready_timeout_sec)
+                    if not pod.hourly_price_usd:
+                        pod.hourly_price_usd = offer.price_for(chosen_cloud) or 0.0
+                    if not pod.gpu_name:
+                        pod.gpu_name = offer.display_name
+                    session.pod = pod
+                    self.state.set_active(session)
+                except Exception as exc:
+                    last_err = exc
+                    self.log(f"Pod {pod.pod_id} ağ hatası ({exc}); fatura yazmaması için siliniyor...")
+                    try:
+                        provider.terminate_pod(pod.pod_id)
+                    except Exception:
+                        pass
+                    if boot_attempts < max_boot_attempts:
+                        self.log("Sıradaki uygun GPU deneniyor...")
+                        pod = None
+                        continue
+                    session.active = False
+                    session.ended_at = datetime.now(timezone.utc)
+                    session.metadata["end_reason"] = f"boot_failed: {exc}"
+                    self.state.archive_active(session)
+                    raise
+
                 try:
-                    provider.terminate_pod(pod.pod_id)
-                except Exception:
-                    pass
-                session.active = False
-                session.ended_at = datetime.now(timezone.utc)
-                session.metadata["end_reason"] = f"boot_failed: {exc}"
-                self.state.archive_active(session)
-                raise
+                    transport = self.transport_factory(pod, self.config)
+                    try:
+                        self.log(f"SSH bağlantısı kuruluyor ({pod.public_ip}:{pod.ssh_port})...")
+                        transport.wait_ready(timeout_sec=self.config.ssh.ready_timeout_sec)
+                        ts_ip = self._detect_tailscale_ip(transport)
+                        if ts_ip:
+                            pod.tailscale_ip = ts_ip
+                            self.log(f"Tailscale doğrudan IP algılandı: {ts_ip}")
+                        hydrated_id = self._hydrate_remote(transport)
+                    finally:
+                        transport.close()
+                except Exception as exc:
+                    self.log(f"Kurulum hatası ({exc}); yarım kalan pod {pod.pod_id} fatura yazmaması için siliniyor...")
+                    try:
+                        provider.terminate_pod(pod.pod_id)
+                    except Exception:
+                        pass
+                    session.active = False
+                    session.ended_at = datetime.now(timezone.utc)
+                    session.metadata["end_reason"] = f"boot_failed: {exc}"
+                    self.state.archive_active(session)
+                    raise
+                break
+
+            if pod is None or offer is None or session is None:
+                raise RuntimeError(
+                    f"Hiçbir GPU/bölgede pod başlatılamadı (denenen: {', '.join(tried_labels)}): {last_err}"
+                ) from last_err
 
             session.pod = pod
             session.last_snapshot_id = hydrated_id

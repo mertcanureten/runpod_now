@@ -641,7 +641,12 @@
     }
   }
 
-  function renderReadiness(env, boot) {
+  function formatBalance(val) {
+    if (val === null || val === undefined || isNaN(Number(val))) return "—";
+    return "$" + Number(val).toFixed(2);
+  }
+
+  function renderReadiness(env, boot, account) {
     const mlBusy = boot && boot.running;
     const checks = [
       { label: "RunPod API", ok: env.has_api_key, focusId: "cfgApiKey" },
@@ -649,10 +654,14 @@
       { label: "Gömülü SSH", ok: env.has_ssh_key, focusId: "cfgApiKey" },
       { label: mlBusy ? "Moonlight Kuruluyor" : "Gömülü Moonlight", ok: env.has_moonlight, focusId: "cfgBitrate" }
     ];
-    const sig = checks.map(function (c) { return c.label + ":" + (c.ok ? 1 : 0); }).join("|");
+    const balVal = account ? account.balance_usd : null;
+    const balText = formatBalance(balVal);
+    const balDot = (balVal != null && Number(balVal) < 1.0) ? "warn" : (balVal != null ? "ok" : "warn");
+    const sig = checks.map(function (c) { return c.label + ":" + (c.ok ? 1 : 0); }).join("|") +
+      "|bal:" + (env.has_api_key ? balText : "off");
     if (!shouldRender("readiness", sig)) return;
     const strip = document.getElementById("readinessStrip");
-    strip.innerHTML = checks.map(function (c) {
+    let html = checks.map(function (c) {
       const dotCls = c.ok ? "ok" : "warn";
       const stateWord = c.ok ? "Hazır" : "Ayarla";
       return (
@@ -662,6 +671,27 @@
         "</button>"
       );
     }).join("");
+    if (env.has_api_key) {
+      html +=
+        '<button type="button" class="ready-chip num" data-action="refresh-balance" title="RunPod bakiyesini yenilemek için tıklayın">' +
+          '<span class="status-dot ' + balDot + '" aria-hidden="true"></span>' +
+          "<span>Bakiye: " + esc(balText) + "</span>" +
+        "</button>";
+    }
+    strip.innerHTML = html;
+  }
+
+  function renderAccountMetrics(account) {
+    const balVal = account ? account.balance_usd : null;
+    const spendVal = (account && account.current_spend_per_hr != null) ? Number(account.current_spend_per_hr) : 0;
+    const balText = formatBalance(balVal);
+    const spendText = "Anlık harcama: $" + spendVal.toFixed(3) + "/saat";
+    const kBal = document.getElementById("kpiAccountBalance");
+    const kSpend = document.getElementById("kpiAccountSpend");
+    const cfgBal = document.getElementById("cfgBalanceMeta");
+    if (kBal) kBal.textContent = balText;
+    if (kSpend) kSpend.textContent = spendText;
+    if (cfgBal) cfgBal.textContent = balVal != null ? (balText + " USD") : "—";
   }
 
   function renderDock(data) {
@@ -1297,7 +1327,8 @@
     syncStreamPresetFromPrefs(data.preferences);
     document.getElementById("platformScope").textContent = data.environment.os + " · Yerleşik Uygulama";
     renderBootstrapAndOnboarding(data);
-    renderReadiness(data.environment, data.bootstrap);
+    renderReadiness(data.environment, data.bootstrap, data.account);
+    renderAccountMetrics(data.account);
     renderDock(data);
     renderErrorBanner(data.job);
     renderLibrary(data);
@@ -1676,6 +1707,18 @@
         if (act === "dock-moonlight") openMoonlightClient(false);
         if (act === "dock-stop") requestShutdown(false);
         if (act === "quick-checkpoint") requestCheckpoint("kutuphane-checkpoint");
+        if (act === "refresh-balance") {
+          api("/api/account/refresh", "POST", {}).then(function (acc) {
+            if (state.overview) {
+              state.overview.account = acc;
+              renderReadiness(state.overview.environment, state.overview.bootstrap, acc);
+              renderAccountMetrics(acc);
+            }
+            showToast("RunPod bakiyesi güncellendi: " + formatBalance(acc.balance_usd));
+          }).catch(function (err) {
+            showToast("Bakiye alınamadı: " + err.message);
+          });
+        }
         return;
       }
 

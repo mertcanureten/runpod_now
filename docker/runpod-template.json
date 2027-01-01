@@ -4,7 +4,7 @@
   "containerDiskInGb": 25,
   "volumeInGb": 120,
   "volumeMountPath": "/workspace",
-  "ports": "22/tcp,47984/tcp,47989/tcp,47990/tcp,48010/tcp,47998/udp,47999/udp,48000/udp,48010/udp",
+  "ports": "22/tcp,47984/tcp,47989/tcp,47990/tcp,48010/tcp",
   "env": [
     { "key": "STREAM_RESOLUTION", "value": "1920x1080" },
     { "key": "IDLE_TIMEOUT_MINUTES", "value": "15" },

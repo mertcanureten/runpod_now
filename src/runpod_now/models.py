@@ -59,6 +59,9 @@ class PodInfo(BaseModel):
     public_ip: str | None = None
     ssh_port: int | None = None
     tailscale_ip: str | None = None
+    last_status_change: str | None = None
+    uptime_seconds: int | None = None
+    supports_public_ip: bool | None = None
     ports: list[PortMapping] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

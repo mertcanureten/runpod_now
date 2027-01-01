@@ -589,3 +589,133 @@ def test_clear_error_endpoint(tmp_path: Path) -> None:
         assert ov["job"]["stage"] == "idle"
     finally:
         controller.stop()
+
+
+def test_pod_launch_spec_uses_tcp_only_and_parses_account_balance() -> None:
+    spec = PodLaunchSpec(name="test", gpu_id="L4", docker_image="ghcr.io/mertcanureten/runpod-now:latest")
+    assert "/udp" not in spec.ports
+    assert "22/tcp" in spec.ports
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        q = json.loads(req.content.decode("utf-8"))["query"]
+        if "AccountBalance" in q:
+            return httpx.Response(
+                200,
+                json={"data": {"myself": {"id": "u_1", "clientBalance": 9.98, "currentSpendPerHr": 0.17}}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "pod": {
+                        "id": "pod_x",
+                        "name": "runpod-now-x",
+                        "desiredStatus": "RUNNING",
+                        "lastStatusChange": "Rented by User: Fri Jan 01",
+                        "costPerHr": 0.17,
+                        "machine": {"gpuDisplayName": "RTX A4000", "dataCenterId": "EU-RO-1", "supportPublicIp": False},
+                        "runtime": {"uptimeInSeconds": 45, "ports": []},
+                    }
+                }
+            },
+        )
+
+    provider = RunPodProvider("rpa_bal", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    bal = provider.get_account_balance()
+    assert bal == {"account_id": "u_1", "balance_usd": 9.98, "current_spend_per_hr": 0.17}
+
+    pod = provider.get_pod("pod_x")
+    assert pod is not None
+    assert pod.last_status_change == "Rented by User: Fri Jan 01"
+    assert pod.uptime_seconds == 45
+    assert pod.supports_public_ip is False
+
+
+def test_wait_for_pod_network_fast_fails_without_public_ip(tmp_path: Path) -> None:
+    logs: list[str] = []
+
+    class NoPubIpProvider:
+        def __init__(self, supports: bool | None, uptime: int | None) -> None:
+            self.supports = supports
+            self.uptime = uptime
+
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
+            return []
+
+        def create_pod(self, spec: PodLaunchSpec):
+            raise NotImplementedError
+
+        def get_pod(self, pod_id: str) -> PodInfo | None:
+            return PodInfo(
+                pod_id=pod_id,
+                name="runpod-now-np",
+                status="RUNNING",
+                last_status_change="Container running",
+                uptime_seconds=self.uptime,
+                supports_public_ip=self.supports,
+                ports=[],
+            )
+
+        def list_pods(self):
+            return []
+
+        def terminate_pod(self, pod_id: str) -> bool:
+            return True
+
+    # Case 1: supports_public_ip is False
+    mgr1 = SessionManager(
+        AppConfig(),
+        provider=NoPubIpProvider(supports=False, uptime=5),
+        state_store=StateStore(tmp_path / "s1.json"),
+        vault=SaveVault(tmp_path / "v1"),
+        sleep_fn=lambda _: None,
+        log_fn=logs.append,
+    )
+    with pytest.raises(RuntimeError, match="public IP desteklemiyor"):
+        mgr1._wait_for_pod_network("pod_1", timeout_sec=60)
+    assert any("Container running" in line for line in logs)
+
+    # Case 2: RUNNING for >= 30s with no public IP/SSH port assigned
+    mgr2 = SessionManager(
+        AppConfig(),
+        provider=NoPubIpProvider(supports=True, uptime=35),
+        state_store=StateStore(tmp_path / "s2.json"),
+        vault=SaveVault(tmp_path / "v2"),
+        sleep_fn=lambda _: None,
+    )
+    with pytest.raises(RuntimeError, match="public IP/SSH portu atanmadı"):
+        mgr2._wait_for_pod_network("pod_2", timeout_sec=60)
+
+
+def test_account_refresh_endpoint_and_overview_balance(tmp_path: Path) -> None:
+    cfg = AppConfig()
+    cfg.provider.api_key = "rpa_acc_test"
+    cfg.saves.local_vault_dir = str(tmp_path / "vault")
+    cfg_path = tmp_path / "config.yaml"
+    save_config(cfg, cfg_path)
+
+    class BalanceProvider:
+        def get_account_balance(self):
+            return {"account_id": "u_acc", "balance_usd": 9.98, "current_spend_per_hr": 0.17}
+
+        def list_gpu_offers(self, _cloud_type):
+            return []
+
+    controller = DashboardController(
+        config_path=cfg_path,
+        state_store=StateStore(tmp_path / "state.json"),
+        library_store=GameLibraryStore(tmp_path / "library.json"),
+        provider_factory=lambda _c: BalanceProvider(),
+        enable_auto_checkpoint_loop=False,
+        enable_auto_bootstrap=False,
+    )
+    try:
+        status, _ct, body = dispatch_http_request(controller, "POST", "/api/account/refresh", b"{}")
+        assert status == 200
+        assert json.loads(body.decode("utf-8"))["balance_usd"] == 9.98
+
+        ov = controller.get_overview(reconcile_remote=False)
+        assert ov["account"]["balance_usd"] == 9.98
+        assert ov["account"]["current_spend_per_hr"] == 0.17
+    finally:
+        controller.stop()
