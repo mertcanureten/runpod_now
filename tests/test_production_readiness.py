@@ -1978,6 +1978,19 @@ def test_dockerfile_and_entrypoint_crash_loop_hardening() -> None:
     assert "chown -R gamer:gamer /home/gamer/.local" in entrypoint
     assert "chown -R gamer:gamer /workspace/steam /workspace/saves_staging" in entrypoint
     assert "chmod -R a+rwX /workspace/steam /workspace/saves_staging" in entrypoint
+    assert "chmod 1777 /tmp/.X11-unix" in entrypoint
+    assert 'su - gamer -c "Xvfb' in entrypoint
+    assert "pulseaudio -n" in entrypoint
+    assert "auth-anonymous=1" in entrypoint
+
+    launch_steam = (repo_root / "docker" / "launch-steam.sh").read_text(encoding="utf-8")
+    assert "steam-runtime-check-requirements" in launch_steam
+    assert "-no-cef-sandbox" in launch_steam
+
+    apps_json = json.loads((repo_root / "docker" / "sunshine" / "apps.json").read_text(encoding="utf-8"))
+    steam_app = next(a for a in apps_json["apps"] if a["name"] == "Steam")
+    assert steam_app["detached"] == ["/usr/local/bin/launch-steam.sh"]
+    assert "COPY docker/launch-steam.sh /usr/local/bin/launch-steam.sh" in dockerfile
 
 
 def test_ssh_abort_check_detects_crash_loops_and_termination(

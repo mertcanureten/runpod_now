@@ -34,6 +34,7 @@ RUN dpkg --add-architecture i386 && \
       xvfb \
       xserver-xorg-video-dummy \
       x11-xserver-utils \
+      x11-utils \
       xterm \
       zenity \
       openbox \
@@ -131,8 +132,9 @@ COPY docker/wolf/config.toml /etc/runpod_now/wolf.toml
 COPY docker/sunshine/sunshine.conf /home/gamer/.config/sunshine/sunshine.conf
 COPY docker/sunshine/apps.json /home/gamer/.config/sunshine/apps.json
 COPY docker/ludusavi/config.yaml /home/gamer/.config/ludusavi/config.yaml
+COPY docker/launch-steam.sh /usr/local/bin/launch-steam.sh
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh && \
+RUN chmod +x /usr/local/bin/launch-steam.sh /usr/local/bin/entrypoint.sh && \
     chown -R gamer:gamer /home/gamer/.config/sunshine /home/gamer/.config/ludusavi
 
 # SSH (22), Moonlight/Sunshine TCP (47984, 47989, 47990, 48010) & UDP (47998-48000, 48010)

@@ -1,14 +1,15 @@
 {
   "env": {
     "STEAM_COMPAT_CLIENT_INSTALL_PATH": "/home/gamer/.local/share/Steam",
-    "STEAM_COMPAT_DATA_PATH": "/workspace/steam/compatdata"
+    "STEAM_COMPAT_DATA_PATH": "/workspace/steam/compatdata",
+    "GTK_A11Y": "none"
   },
   "apps": [
     {
       "name": "Steam",
       "output": "",
       "detached": [
-        "steam -bigpicture -tenfoot"
+        "/usr/local/bin/launch-steam.sh"
       ],
       "image-path": "steam.png"
     },

@@ -86,14 +86,19 @@ if ! su - gamer -c "test -w /workspace/steam" >/dev/null 2>&1; then
     chmod -R a+rwX /workspace/steam /workspace/saves_staging || echo "[runpod_now][WARN] chmod /workspace failed"
 fi
 
-# 6. Start headless virtual X display & window manager for game capture
+# 6. Start headless virtual X display & window manager for game capture (as gamer so MIT-SHM works)
+mkdir -p /tmp/.X11-unix || true
+chmod 1777 /tmp/.X11-unix || true
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}" || true
-Xvfb "${DISPLAY_VAL}" -screen 0 "${STREAM_RESOLUTION:-1920x1080}x24" +extension RANDR +extension GLX &
-sleep 1
+su - gamer -c "Xvfb ${DISPLAY_VAL} -screen 0 ${STREAM_RESOLUTION:-1920x1080}x24 +extension RANDR +extension GLX >/tmp/xvfb.log 2>&1 &" || echo "[runpod_now][WARN] Xvfb start failed"
+sleep 1.5
+su - gamer -c "DISPLAY=${DISPLAY_VAL} xsetroot -solid '#141414'" >/dev/null 2>&1 || true
 su - gamer -c "DISPLAY=${DISPLAY_VAL} XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} openbox &" || echo "[runpod_now][WARN] openbox failed"
 
-# 7. Start PulseAudio virtual sink for Moonlight audio capture
-su - gamer -c "XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} pulseaudio --start --exit-idle-time=-1 --load='module-native-protocol-unix socket=${PULSE_SOCKET_VAL} auth-anonymous=1' --load='module-null-sink sink_name=moonlight_sink sink_properties=device.description=MoonlightAudio'" || echo "[runpod_now][WARN] pulseaudio start failed"
+# 7. Start PulseAudio virtual sink for Moonlight audio capture (-n skips default.pa auth conflicts)
+su - gamer -c "XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} pulseaudio -k" >/dev/null 2>&1 || true
+rm -f "${PULSE_SOCKET_VAL}" || true
+su - gamer -c "XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} pulseaudio -n --daemonize=yes --exit-idle-time=-1 --load='module-native-protocol-unix socket=${PULSE_SOCKET_VAL} auth-anonymous=1' --load='module-null-sink sink_name=moonlight_sink sink_properties=device.description=MoonlightAudio' --load='module-always-sink'" || echo "[runpod_now][WARN] pulseaudio start failed"
 su - gamer -c "XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} PULSE_SERVER=unix:${PULSE_SOCKET_VAL} pactl set-default-sink moonlight_sink" || echo "[runpod_now][WARN] pactl set-default-sink failed"
 
 # 8. Configure Sunshine Web UI credentials (per-session password injected by orchestrator)
