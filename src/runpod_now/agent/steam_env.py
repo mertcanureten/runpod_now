@@ -357,6 +357,31 @@ def is_fully_installed(state: dict[str, str]) -> bool:
     return bool(flags & 4) and not flags & (2 | 256 | 512 | 1024)
 
 
+_STEAM_WINDOW = re.compile(r'^\s+(0x[0-9a-f]+) .*\("steamwebhelper" "steam"\)\s+(\d+)x\d+', re.MULTILINE)
+
+
+def steam_window_visible(
+    env: dict[str, str],
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Whether Steam shows a real window (login, library), not just its tiny hidden helper windows.
+
+    Process names cannot tell: Chromium's renderers are forked from a zygote and keep its command line.
+    """
+
+    def xwininfo(*args: str) -> str:
+        res = run_cmd(["xwininfo", *args], env=env, capture_output=True, text=True, check=False, timeout=5)
+        return res.stdout or ""
+
+    try:
+        return any(
+            int(width) >= 400 and "IsViewable" in xwininfo("-id", window)
+            for window, width in _STEAM_WINDOW.findall(xwininfo("-root", "-tree"))
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def iter_process_cmdlines(proc_root: Path = Path("/proc")) -> Iterable[tuple[int, str]]:
     for entry in proc_root.iterdir():
         if entry.name.isdigit():

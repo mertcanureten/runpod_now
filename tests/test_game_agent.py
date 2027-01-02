@@ -241,3 +241,36 @@ def test_client_shim_and_runtime_depots_run_commands_without_a_container(tmp_pat
         capture_output=True, text=True, env={"PATH": os.environ["PATH"]},
     )
     assert out.stdout.split() == [str(depot / ".runpod_now/x86_64"), "libonly_in_runtime.so.1"]
+
+
+# Captured on a RunPod pod while Steam's login screen was on display.
+HELPER_WINDOWS = """
+     0x2a00003 "steamwebhelper": ("steamwebhelper" "Steamwebhelper")  200x200+0+0  +0+0
+     0x2a00001 "steamwebhelper": ("steamwebhelper" "Steamwebhelper")  10x10+10+10  +10+10
+"""
+LOGIN_WINDOW = """        0x3a00033 "Steam Big Picture Mode": ("steamwebhelper" "steam")  1920x1080+0+0  +0+0
+"""
+
+
+@pytest.mark.parametrize(
+    ("tree", "map_state", "expected"),
+    [
+        (HELPER_WINDOWS + LOGIN_WINDOW, "IsViewable", True),
+        (HELPER_WINDOWS + LOGIN_WINDOW, "IsUnMapped", False),
+        (HELPER_WINDOWS, "IsViewable", False),
+        ("", "", False),
+    ],
+)
+def test_steam_ui_is_ready_only_when_its_window_is_on_screen(tree: str, map_state: str, expected: bool) -> None:
+    def fake_xwininfo(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        out = tree if "-tree" in cmd else f"  Map State: {map_state}\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    assert steam_env.steam_window_visible({"DISPLAY": ":99"}, fake_xwininfo) is expected
+
+
+def test_steam_ui_check_survives_a_dead_x_server() -> None:
+    def hangs(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, 5)
+
+    assert steam_env.steam_window_visible({}, hangs) is False

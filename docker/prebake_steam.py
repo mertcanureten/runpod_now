@@ -20,6 +20,7 @@ HOME = Path.home()
 ROOT = HOME / ".local/share/Steam"
 SHIM = HOME / ".local/share/runpod_now/steamrt"
 LOG = Path("/tmp/prebake-steam.log")
+DIAGNOSTIC_LOGS = ("bootstrap_log.txt", "webhelper.txt", "webhelper-linux.txt", "cef_log.txt", "console-linux.txt")
 STARTED = time.monotonic()
 CHECK = ROOT / "ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-check-requirements"
 
@@ -97,7 +98,7 @@ def verify_client() -> None:
     updated = ROOT / "package/steam_client_steamrt64.installed"
     while time.monotonic() < deadline:
         report_bootstrap_progress(seen)
-        ready = updated.is_file() and any("steamwebhelper" in c and "--type=renderer" in c for _, c in steam_env.iter_process_cmdlines())
+        ready = updated.is_file() and steam_env.steam_window_visible(steam_env_vars())
         ready_since = (ready_since or time.monotonic()) if ready else None
         if ready_since and time.monotonic() - ready_since > 12:
             subprocess.run(["/usr/bin/steam", "-shutdown"], env=steam_env_vars(), check=False, timeout=30)
@@ -105,7 +106,7 @@ def verify_client() -> None:
             kill_steam()
             return
         time.sleep(0.5)
-    raise SystemExit("Steam UI process did not stay up")
+    raise SystemExit("Steam did not show its window")
 
 
 def clean() -> None:
@@ -124,9 +125,12 @@ def main() -> None:
         verify_client()
         report("64-bit client updated, UI stayed up")
     except BaseException:
-        for log in (LOG, ROOT / "logs/bootstrap_log.txt"):
+        for log in (LOG, *(ROOT / "logs" / n for n in DIAGNOSTIC_LOGS)):
             if log.exists():
-                print(f"--- {log}\n{log.read_text(errors='replace')[-6000:]}", file=sys.stderr)
+                print(f"--- {log}\n{log.read_text(errors='replace')[-4000:]}", file=sys.stderr)
+        subprocess.run(["xwininfo", "-root", "-tree"], env=steam_env_vars(), stdout=sys.stderr, check=False)
+        for pid, cmd in steam_env.iter_process_cmdlines():
+            print(pid, cmd[:160], file=sys.stderr)
         raise
     finally:
         kill_steam()

@@ -14,7 +14,11 @@ cleanup() {
     if [[ "$status" -ne 0 ]]; then
         echo "=== smoke test failed; container state ==="
         docker logs "$NAME" 2>&1 | tail -40 || true
-        docker exec "$NAME" bash -c 'tail -n 60 /tmp/runpod_now/*.log /tmp/runpod_now/daemon.out /tmp/xvfb.log; ps -eo user,args | cut -c1-160 | tail -40' || true
+        docker exec "$NAME" bash -c '
+            cd /home/gamer/.local/share/Steam/logs
+            tail -n 50 /tmp/runpod_now/*.log /tmp/runpod_now/daemon.out /tmp/xvfb.log console-linux.txt webhelper*.txt cef_log.txt
+            DISPLAY=:99 xwininfo -root -tree | head -40
+            ps -eo user,args | cut -c1-160 | tail -40' || true
     fi
     docker rm -f "$NAME" >/dev/null 2>&1 || true
     exit "$status"

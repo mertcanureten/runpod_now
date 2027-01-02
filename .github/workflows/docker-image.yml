@@ -34,7 +34,12 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Free disk space for the Steam and Proton layers
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+        run: |
+          df -h /
+          # Deleting these takes minutes, so do it only on runners with a small disk.
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 50 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          fi
 
       - name: Name the image
         id: name
@@ -76,7 +81,12 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Free disk space for the image
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+        run: |
+          df -h /
+          # Deleting these takes minutes, so do it only on runners with a small disk.
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 50 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          fi
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3

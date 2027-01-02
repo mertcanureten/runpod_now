@@ -123,7 +123,7 @@ class SteamControl:
         return (self.proc is not None and self.proc.poll() is None) or self._pid() is not None
 
     def is_ui_ready(self) -> bool:
-        return any("steamwebhelper" in c and "--type=renderer" in c for _, c in steam_env.iter_process_cmdlines())
+        return steam_env.steam_window_visible(steam_env.steam_client_env(self.shim_dir))
 
     def start(self) -> None:
         steam_env.ensure_client_runtime_shim(self.root, self.shim_dir)
