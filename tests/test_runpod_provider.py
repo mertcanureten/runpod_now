@@ -142,3 +142,42 @@ def test_graphql_error_raises() -> None:
     provider = RunPodProvider("rpa_test", http_client=_mock_client(handler))
     with pytest.raises(RunPodApiError, match="Insufficient funds"):
         provider.list_pods()
+
+
+def _regional_handler(request: httpx.Request) -> httpx.Response:
+    """Romania has an expensive RTX 4000 Ada in the secure cloud, Sweden a cheaper one; community is empty."""
+    import re
+
+    query = json.loads(request.content)["query"]
+    assert "allowedCudaVersions" in query
+    gpu: dict[str, object] = {"id": "ADA", "displayName": "RTX 4000 Ada", "memoryInGb": 20}
+    for code, secure in re.findall(r"(\w\w): lowestPrice\(input: { gpuCount: 1, secureCloud: (\w+)", query):
+        price = {"RO": 0.3, "SE": 0.2}.get(code) if secure == "true" else None
+        gpu[code] = {"uninterruptablePrice": price, "stockStatus": "Low" if price else None}
+    return httpx.Response(200, json={"data": {"gpuTypes": [gpu]}})
+
+
+def test_regional_offers_list_near_countries_in_the_requested_order() -> None:
+    provider = RunPodProvider("rpa_test", http_client=_mock_client(_regional_handler))
+    countries = ["RO", "BG", "GR", "HU", "SK", "CZ", "PL", "SE"]  # spans two requests
+    ((offer, cloud),) = provider.list_regional_offers(countries)
+    assert (offer.gpu_id, cloud, offer.country_codes) == ("ADA", CloudType.SECURE, ["RO", "SE"])
+    assert offer.price_for(cloud) == 0.3  # the price cap must hold in every listed country
+
+
+def test_regional_lookup_survives_api_errors() -> None:
+    provider = RunPodProvider("rpa_test", http_client=_mock_client(lambda _r: httpx.Response(500)))
+    assert provider.list_regional_offers(["RO"]) == []
+
+
+def test_pods_are_requested_near_the_player_with_a_current_driver() -> None:
+    sent: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.update(json.loads(request.content)["variables"]["input"])
+        return httpx.Response(200, json={"data": {"podFindAndDeployOnDemand": {"id": "p"}}})
+
+    provider = RunPodProvider("rpa_test", http_client=_mock_client(handler))
+    provider.create_pod(PodLaunchSpec(name="n", gpu_id="ADA", docker_image="i", country_code="RO"))
+    assert sent["countryCode"] == "RO"
+    assert "12.4" not in sent["allowedCudaVersions"] and "13.0" in sent["allowedCudaVersions"]

@@ -61,7 +61,9 @@ echo "--- Proton runs a Windows program without a container runtime"
 expect proton-Windows_NT in_pod su - gamer -c '
     export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.local/share/Steam STEAM_COMPAT_DATA_PATH=/tmp/smoke-prefix
     mkdir -p "$STEAM_COMPAT_DATA_PATH"
-    timeout 120 "$STEAM_COMPAT_CLIENT_INSTALL_PATH/compatibilitytools.d/runpod-proton/proton" run cmd /c "echo proton-%OS%"'
+    timeout 120 "$STEAM_COMPAT_CLIENT_INSTALL_PATH/compatibilitytools.d/runpod-proton/proton" \
+        waitforexitandrun cmd /c "echo proton-%OS%> C:\\ok.txt"
+    cat "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/ok.txt"'
 
 echo "--- stream relay starts once and runs unprivileged"
 first="$(in_pod $AGENT.stream_relay ensure)"

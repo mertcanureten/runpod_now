@@ -10,7 +10,9 @@ provider:
   api_key: ""
   # Docker Hub / GHCR üzerindeki streaming imajınız (varsayılan hazır public imaj)
   docker_image: "ghcr.io/mertcanureten/runpod-now:latest"
-  # Türkiye için düşük gecikmeli Avrupa veri merkezleri
+  # Önce bu ülkelerde GPU aranır (yakından uzağa); hiçbirinde yoksa uyarıyla uzak bölgeye geçilir
+  preferred_countries: [RO, BG, GR, HU, SK, CZ, PL, AT, DE, IT, SI, HR, RS, UA, CH, NL, BE, FR, DK, SE, "NO", FI, EE, LV, LT, GB, IE, ES, PT, IS]
+  # Yalnızca kalıcı ağ diski (network volume) kullanılırken denenecek veri merkezleri
   allowed_datacenters:
     - EU-RO-1
     - EU-CZ-1

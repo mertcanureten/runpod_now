@@ -30,6 +30,8 @@ class GpuOffer(BaseModel):
     available: bool = True
     stock_status: str | None = None
     datacenter_id: str | None = None
+    # Countries close to the player that have this GPU in stock, closest first (empty: location unknown).
+    country_codes: list[str] = Field(default_factory=list)
 
     def price_for(self, cloud_type: CloudType) -> float | None:
         if cloud_type == CloudType.COMMUNITY:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -11,6 +12,10 @@ from runpod_now.models import CloudType, GpuOffer, PodInfo, PortMapping
 from runpod_now.providers.base import PodLaunchSpec
 
 RUNPOD_GRAPHQL_ENDPOINT = "https://api.runpod.io/graphql"
+
+# CUDA 12.8 ships with NVIDIA driver 570. Older drivers lack Vulkan features that current DXVK/VKD3D need.
+MODERN_DRIVER_CUDA_VERSIONS = ["12.8", "12.9", *(f"13.{minor}" for minor in range(10))]
+_CUDA_FILTER = "allowedCudaVersions: [" + ", ".join(f'"{v}"' for v in MODERN_DRIVER_CUDA_VERSIONS) + "]"
 
 QUERY_GPU_TYPES = """
 query GpuTypes {
@@ -22,17 +27,17 @@ query GpuTypes {
     securePrice
     communityCloud
     secureCloud
-    commLowest: lowestPrice(input: { gpuCount: 1, secureCloud: false, supportPublicIp: true }) {
+    commLowest: lowestPrice(input: { gpuCount: 1, secureCloud: false, supportPublicIp: true, CUDA_FILTER }) {
       uninterruptablePrice
       stockStatus
     }
-    secLowest: lowestPrice(input: { gpuCount: 1, secureCloud: true, supportPublicIp: true }) {
+    secLowest: lowestPrice(input: { gpuCount: 1, secureCloud: true, supportPublicIp: true, CUDA_FILTER }) {
       uninterruptablePrice
       stockStatus
     }
   }
 }
-"""
+""".replace("CUDA_FILTER", _CUDA_FILTER)
 
 MUTATION_DEPLOY_POD = """
 mutation DeployPod($input: PodFindAndDeployOnDemandInput!) {
@@ -163,6 +168,7 @@ NON_GAMING_GPU_MARKERS = (
     "mi300",
     "mi250",
     "gh200",
+    "v100",  # legacy driver branch; Vulkan hangs on the RunPod hosts that still offer it
 )
 
 
@@ -172,7 +178,7 @@ def is_gaming_compatible_gpu(offer: GpuOffer) -> bool:
     return not any(marker in combined for marker in NON_GAMING_GPU_MARKERS)
 
 
-def _preference_rank(offer: GpuOffer, preferences: list[str]) -> int:
+def preference_rank(offer: GpuOffer, preferences: list[str]) -> int:
     disp = offer.display_name.lower()
     gid = offer.gpu_id.lower()
     for idx, raw_pref in enumerate(preferences):
@@ -211,7 +217,7 @@ def rank_eligible_gpus_from_offers(
         eligible.append(offer)
 
     def rank_key(o: GpuOffer) -> tuple[int, int, float]:
-        p_idx = _preference_rank(o, preferences)
+        p_idx = preference_rank(o, preferences)
         stock_rank = STOCK_PRIORITY.get((o.stock_status or "").strip().lower(), 3)
         return (p_idx, stock_rank, o.price_for(cloud_type) or 999.0)
 
@@ -390,6 +396,53 @@ class RunPodProvider:
             )
         return offers
 
+    def list_regional_offers(self, countries: list[str]) -> list[tuple[GpuOffer, CloudType]]:
+        """Return GPUs in stock in `countries` for both clouds, each with its countries in the given order.
+
+        Community machines belong to no data center, so a country filter is the only way to find near ones.
+        """
+        # RunPod answers 500 when one request asks for too many combinations.
+        chunks = [
+            (cloud, countries[i : i + 6]) for cloud in CloudType for i in range(0, len(countries), 6)
+        ]
+
+        def fetch(chunk: tuple[CloudType, list[str]]) -> list[dict[str, Any]]:
+            cloud, codes = chunk
+            fields = " ".join(
+                f'{code}: lowestPrice(input: {{ gpuCount: 1, secureCloud: {str(cloud == CloudType.SECURE).lower()}, '
+                f'supportPublicIp: true, countryCode: "{code}", {_CUDA_FILTER} }}) '
+                "{ uninterruptablePrice stockStatus }"
+                for code in codes
+            )
+            try:
+                data = self._graphql(f"query RegionalStock {{ gpuTypes {{ id displayName memoryInGb {fields} }} }}")
+            except RunPodApiError:
+                return []
+            return data.get("gpuTypes") or []
+
+        found: dict[tuple[str, CloudType], GpuOffer] = {}
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for (cloud, codes), items in zip(chunks, pool.map(fetch, chunks)):
+                for item in items:
+                    for code in codes:
+                        stock = item.get(code) or {}
+                        price = stock.get("uninterruptablePrice")
+                        if not stock.get("stockStatus") or not price:
+                            continue
+                        offer = found.setdefault(
+                            (str(item["id"]), cloud),
+                            GpuOffer(
+                                gpu_id=str(item["id"]),
+                                display_name=str(item.get("displayName") or item["id"]),
+                                vram_gb=int(item.get("memoryInGb") or 0),
+                                stock_status=str(stock["stockStatus"]),
+                            ),
+                        )
+                        offer.country_codes.append(code)
+                        field = "secure_price_usd" if cloud == CloudType.SECURE else "community_price_usd"
+                        setattr(offer, field, max(float(price), getattr(offer, field) or 0.0))
+        return [(offer, cloud) for (_, cloud), offer in found.items()]
+
     def get_account_balance(self) -> dict[str, Any]:
         """Fetch live RunPod account balance and active hourly burn rate."""
         data = self._graphql(QUERY_ACCOUNT_BALANCE)
@@ -454,6 +507,9 @@ class RunPodProvider:
         }
         if spec.datacenter_id:
             pod_input["dataCenterId"] = spec.datacenter_id
+        if spec.country_code:
+            pod_input["countryCode"] = spec.country_code
+        pod_input["allowedCudaVersions"] = MODERN_DRIVER_CUDA_VERSIONS
         if spec.terminate_after_minutes:
             deadline = datetime.now(timezone.utc) + timedelta(minutes=spec.terminate_after_minutes)
             pod_input["terminateAfter"] = deadline.strftime("%Y-%m-%dT%H:%M:%SZ")

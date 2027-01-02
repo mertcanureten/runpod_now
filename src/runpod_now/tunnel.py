@@ -63,6 +63,7 @@ class UdpRelayClient:
         self._pool = LinkPool()
         self._stop = threading.Event()
         self._ready: queue.Queue[Any] = queue.Queue()
+        self._links_lock = threading.Lock()  # a link moving from `_ready` to the pool must be counted once
         self._wake_r, self._wake_w = create_wakeup_pair()
         self._sel = selectors.DefaultSelector()
         self._sel.register(self._wake_r, selectors.EVENT_READ, ("wake", None))
@@ -132,7 +133,8 @@ class UdpRelayClient:
                 self._wake()
 
         while not self._stop.is_set():
-            missing = self._link_count - len(self._pool.links) - self._ready.qsize()
+            with self._links_lock:
+                missing = self._link_count - len(self._pool.links) - self._ready.qsize()
             workers = [threading.Thread(target=dial_one, daemon=True) for _ in range(missing)]
             for worker in workers:
                 worker.start()
@@ -146,12 +148,13 @@ class UdpRelayClient:
         except OSError:
             pass
         while True:
-            try:
-                sock = self._ready.get_nowait()
-            except queue.Empty:
-                return
-            link = Link(sock, now)
-            self._pool.links.append(link)
+            with self._links_lock:
+                try:
+                    sock = self._ready.get_nowait()
+                except queue.Empty:
+                    return
+                link = Link(sock, now)
+                self._pool.links.append(link)
             self._sel.register(sock, selectors.EVENT_READ, ("link", link))
 
     def _from_moonlight(self, port: int, now: float) -> None:

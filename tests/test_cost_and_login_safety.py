@@ -21,6 +21,7 @@ from runpod_now.agent.watchdog import (
 from runpod_now.config import AppConfig
 from runpod_now.models import CloudType, GpuOffer, PodInfo, StorageMode
 from runpod_now.providers.base import PodLaunchSpec
+from runpod_now.providers.runpod import RunPodProvider
 from runpod_now.session import SessionManager
 from runpod_now.state import StateStore
 from runpod_now.sync.transport import CommandResult
@@ -250,3 +251,63 @@ def test_game_status_is_none_until_the_pod_reports(tmp_path: Path) -> None:
     assert SessionManager.read_game_status(transport) is None
     transport.reply = json.dumps({"stage": "downloading", "updated_at": time.time()})
     assert SessionManager.read_game_status(transport)["stage"] == "downloading"
+
+
+class RegionalRunPod(RunPodProvider):
+    """A near, pricier secure GPU and a cheap community GPU whose location is unknown."""
+
+    def __init__(self, near: bool) -> None:
+        super().__init__("rpa_region_test")
+        self.near, self.specs, self.terminated = near, [], []
+
+    def list_regional_offers(self, countries: list[str]) -> list[tuple[GpuOffer, CloudType]]:
+        ada = GpuOffer(gpu_id="ADA", display_name="ADA", vram_gb=20, secure_price_usd=0.5, country_codes=["RO", "SE"])
+        return [(ada, CloudType.SECURE)] if self.near else []
+
+    def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY) -> list[GpuOffer]:
+        return [GpuOffer(gpu_id="FAR", display_name="FAR", vram_gb=24, community_price_usd=0.1)]
+
+    def create_pod(self, spec: PodLaunchSpec) -> PodInfo:
+        self.specs.append(spec)
+        if spec.country_code == "RO":
+            raise RuntimeError("no instances available")
+        return self.get_pod(f"pod-{spec.gpu_id}")
+
+    def get_pod(self, pod_id: str) -> PodInfo:
+        return PodInfo(pod_id=pod_id, name="n", status="RUNNING", public_ip="203.0.113.1", ssh_port=22)
+
+    def terminate_pod(self, pod_id: str) -> bool:
+        self.terminated.append(pod_id)
+        return True
+
+
+def test_a_near_gpu_wins_over_a_cheaper_one_far_away(tmp_path: Path) -> None:
+    provider = RegionalRunPod(near=True)
+    make_manager(tmp_path, provider, [], AppConfig()).up(auto_launch_moonlight=False)
+    assert [(s.gpu_id, s.country_code) for s in provider.specs] == [("ADA", "RO"), ("ADA", "SE")]
+
+
+def test_far_region_is_used_only_with_a_latency_warning(tmp_path: Path) -> None:
+    provider, messages = RegionalRunPod(near=False), []
+    manager = make_manager(tmp_path, provider, [], AppConfig())
+    manager.log = messages.append
+    manager.up(auto_launch_moonlight=False)
+    assert provider.specs[0].gpu_id == "FAR"
+    assert any("gecikme yüksek olabilir" in m for m in messages)
+
+
+def test_machine_with_a_hanging_vulkan_driver_is_returned_and_replaced(tmp_path: Path) -> None:
+    provider, deployed = RegionalRunPod(near=True), []
+
+    class Transport(RecordingTransport):
+        def run(self, command: str, timeout_sec: int = 180) -> CommandResult:
+            if "vulkaninfo" in command:
+                deployed.append(provider.specs[-1].gpu_id)
+                return CommandResult(0, "VULKAN_BROKEN\n" if deployed == ["ADA"] else "VULKAN_OK\n", "")
+            return super().run(command, timeout_sec)
+
+    manager = make_manager(tmp_path, provider, [], AppConfig())
+    manager.transport_factory = lambda _p, _c: Transport([])
+    result = manager.up(auto_launch_moonlight=False)
+    assert provider.terminated == ["pod-ADA"]
+    assert deployed == ["ADA", "FAR"] and result.session.pod.pod_id == "pod-FAR"

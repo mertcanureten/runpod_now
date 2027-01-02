@@ -459,6 +459,9 @@ def test_session_multi_gpu_and_cross_cloud_fallback_and_helpful_error(tmp_path: 
             super().__init__("rpa_fb_test")
             self.fail_first = True
 
+        def list_regional_offers(self, countries: list[str]) -> list:
+            return []
+
         def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY) -> list[GpuOffer]:
             if cloud_type == CloudType.COMMUNITY:
                 return [
@@ -544,6 +547,9 @@ def test_session_multi_gpu_and_cross_cloud_fallback_and_helpful_error(tmp_path: 
     class ExpensiveOnlyRunPod(RunPodProvider):
         def __init__(self) -> None:
             super().__init__("rpa_exp_test")
+
+        def list_regional_offers(self, countries: list[str]) -> list:
+            return []
 
         def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY) -> list[GpuOffer]:
             if cloud_type == CloudType.SECURE:
@@ -2003,6 +2009,9 @@ def test_session_up_deprioritizes_recently_failed_gpu_on_retry(tmp_path: Path) -
         def __init__(self) -> None:
             self.api_key = "test-key"
 
+        def list_regional_offers(self, countries: list[str]) -> list:
+            return []
+
         def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
             if cloud_type != CloudType.COMMUNITY:
                 return []
@@ -2113,6 +2122,9 @@ def test_session_up_refreshes_live_stock_after_initial_candidates_exhaust(tmp_pa
     class _RefreshProvider(RunPodProvider):
         def __init__(self) -> None:
             self.api_key = "test-key"
+
+        def list_regional_offers(self, countries: list[str]) -> list:
+            return []
 
         def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
             if cloud_type == CloudType.COMMUNITY:

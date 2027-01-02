@@ -61,6 +61,12 @@ class ProviderConfig(BaseModel):
     allowed_datacenters: list[str] = Field(
         default_factory=lambda: ["EU-RO-1", "EU-CZ-1", "EU-SE-1", "EU-NL-1", "EU-FR-1", "EUR-IS-1"]
     )
+    # Searched before any other region, closest to Türkiye first: distance is what decides the latency.
+    preferred_countries: list[str] = Field(
+        default_factory=lambda: (
+            "RO BG GR HU SK CZ PL AT DE IT SI HR RS UA CH NL BE FR DK SE NO FI EE LV LT GB IE ES PT IS".split()
+        )
+    )
     gpu_preferences: list[str] = Field(
         default_factory=lambda: [
             "NVIDIA GeForce RTX 5080",

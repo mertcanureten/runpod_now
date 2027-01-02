@@ -33,6 +33,7 @@ from runpod_now.moonlight import auto_pair_moonlight, launch_moonlight
 from runpod_now.providers.base import CloudGpuProvider, PodLaunchSpec
 from runpod_now.providers.runpod import (
     RunPodProvider,
+    preference_rank,
     rank_eligible_gpus_from_offers,
     select_best_gpu_from_offers,
 )
@@ -262,8 +263,14 @@ class SessionManager:
         sunshine_pass: str | None = None,
     ) -> PodInfo:
         """Try explicit datacenter or iterate through allowed EU datacenters if one has no stock."""
+        countries: list[str] = []
         if explicit_datacenter:
             candidates: list[str | None] = [explicit_datacenter]
+        elif offer.country_codes:
+            countries, candidates = offer.country_codes, [None]
+        elif self._searches_by_country():
+            self.log("UYARI: Yakın ülkelerde uygun GPU yok; uzak bir bölge deneniyor, gecikme yüksek olabilir.")
+            candidates = [None]
         elif self.config.provider.allowed_datacenters:
             candidates = [*self.config.provider.allowed_datacenters, None]
         else:
@@ -275,10 +282,13 @@ class SessionManager:
             sunshine_pass=sunshine_pass,
         )
         layouts = self._disk_layouts(net_vol_id)
-        attempts = [(dc, *layouts[0]) for dc in candidates] + [(candidates[-1], *alt) for alt in layouts[1:]]
+        places: list[tuple[str | None, str | None]] = (
+            [(None, country) for country in countries] if countries else [(dc, None) for dc in candidates]
+        )
+        attempts = [(*place, *layouts[0]) for place in places] + [(*places[-1], *alt) for alt in layouts[1:]]
         last_exc: Exception | None = None
-        for dc, container_gb, volume_gb in attempts:
-            label = dc or "auto"
+        for dc, country, container_gb, volume_gb in attempts:
+            label = dc or country or "auto"
             self.log(f"Deploying ephemeral pod {pod_name} on {offer.display_name} ({target_cloud.value} / {label})...")
             spec = PodLaunchSpec(
                 name=pod_name,
@@ -289,6 +299,7 @@ class SessionManager:
                 ephemeral_volume_gb=volume_gb,
                 network_volume_id=net_vol_id,
                 datacenter_id=dc,
+                country_code=country,
                 env=env,
                 terminate_after_minutes=(
                     self.config.safety.max_session_minutes + PROVIDER_TERMINATE_GRACE_MINUTES
@@ -689,13 +700,50 @@ class SessionManager:
             key=lambda item: 1 if (item[0].gpu_id, item[1].value) in self._recent_boot_failures else 0,
         )
 
+    def _searches_by_country(self) -> bool:
+        return (
+            isinstance(self.provider, RunPodProvider)
+            and bool(self.config.provider.preferred_countries)
+            and not self._uses_network_volume()
+        )
+
+    def _nearby_candidates(self) -> list[tuple[GpuOffer, CloudType]]:
+        """Affordable GPUs close to the player from both clouds, by preference and then price."""
+        if not self._searches_by_country():
+            return []
+        cfg = self.config.provider
+        nearby: list[tuple[GpuOffer, CloudType]] = []
+        offers = self.provider.list_regional_offers(cfg.preferred_countries)
+        for cloud in CloudType:
+            ranked = rank_eligible_gpus_from_offers(
+                [offer for offer, offer_cloud in offers if offer_cloud == cloud],
+                preferences=cfg.gpu_preferences,
+                max_hourly_price_usd=cfg.max_hourly_price_usd,
+                min_vram_gb=cfg.min_vram_gb,
+                cloud_type=cloud,
+            )
+            nearby.extend((offer, cloud) for offer in ranked)
+        nearby.sort(key=lambda c: (preference_rank(c[0], cfg.gpu_preferences), c[0].price_for(c[1]) or 999.0))
+        return nearby
+
+    def _verify_gpu(self, transport: RemoteTransport) -> None:
+        """Reject a machine whose Vulkan driver hangs or is missing: no Proton game could start on it."""
+        res = transport.run(
+            "command -v vulkaninfo >/dev/null || exit 0; "
+            "if su - gamer -c 'env -u DISPLAY timeout -k 1 15 vulkaninfo --summary' 2>/dev/null </dev/null "
+            "| grep -q PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; then echo VULKAN_OK; else echo VULKAN_BROKEN; fi",
+            timeout_sec=30,
+        )
+        if "VULKAN_BROKEN" in (res.stdout or ""):
+            raise RuntimeError("bu sunucunun ekran kartı sürücüsü oyun çalıştıramıyor (Vulkan yanıt vermiyor)")
+
     def _collect_gpu_candidates(
         self,
         provider: CloudGpuProvider,
         primary_cloud: CloudType,
         alt_cloud: CloudType,
     ) -> tuple[list[tuple[GpuOffer, CloudType]], list[GpuOffer], list[GpuOffer]]:
-        candidates: list[tuple[GpuOffer, CloudType]] = []
+        candidates = self._nearby_candidates()
         primary_offers = provider.list_gpu_offers(primary_cloud)
         if not primary_offers and not isinstance(provider, RunPodProvider):
             raise RuntimeError("No GPU offers available from provider")
@@ -762,6 +810,7 @@ class SessionManager:
                     cloud_type=primary_cloud,
                     gpu_override=gpu_override,
                 )
+                gpu_candidates += [c for c in self._nearby_candidates() if c[0].gpu_id == chosen.gpu_id]
                 gpu_candidates.append((chosen, primary_cloud))
             else:
                 gpu_candidates, primary_offers, alt_offers = self._collect_gpu_candidates(
@@ -951,6 +1000,7 @@ class SessionManager:
                             )
                         else:
                             transport.wait_ready(timeout_sec=ssh_timeout)
+                        self._verify_gpu(transport)
                         ts_ip = self._detect_tailscale_ip(transport)
                         if ts_ip:
                             pod.tailscale_ip = ts_ip
