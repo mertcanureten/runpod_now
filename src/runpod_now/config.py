@@ -187,6 +187,8 @@ class MoonlightConfig(BaseModel):
     bitrate_kbps: int = 40000
     display_mode: str = "fullscreen"
     video_codec: str = "HEVC"
+    # Smooths uneven frame arrival by holding frames back, which adds up to one frame of latency.
+    frame_pacing: bool = False
 
 
 class SteamConfig(BaseModel):

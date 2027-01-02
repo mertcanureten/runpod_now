@@ -54,9 +54,12 @@ def test_build_moonlight_stream_and_pair_commands() -> None:
         "--audio-config",
         "stereo",
         "--vsync",
-        "--frame-pacing",
+        "--no-frame-pacing",
         "--keep-awake",
     ]
+
+    cfg.frame_pacing = True
+    assert "--frame-pacing" in build_moonlight_command(exe, "203.0.113.10", cfg)
 
     pair_cmd = build_moonlight_command(exe, "203.0.113.10", cfg, pair_only=True)
     assert pair_cmd == [str(exe), "pair", "203.0.113.10"]

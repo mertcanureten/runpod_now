@@ -136,7 +136,7 @@ def build_moonlight_command(
         "--audio-config",
         "stereo",
         "--vsync",
-        "--frame-pacing",
+        "--frame-pacing" if cfg.frame_pacing else "--no-frame-pacing",
         "--keep-awake",
     ]
 

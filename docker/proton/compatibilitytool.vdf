@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "runpod-proton"
+    {
+      "install_path" "."
+      "display_name" "Proton (runpod_now)"
+      "from_oslist"  "windows"
+      "to_oslist"    "linux"
+    }
+  }
+}

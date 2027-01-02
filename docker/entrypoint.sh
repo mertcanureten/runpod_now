@@ -39,7 +39,12 @@ else
 fi
 
 # 2. Start system D-Bus daemon (required by Steam/Proton & desktop tools)
-mkdir -p /run/dbus || true
+# Every pod gets its own machine-id instead of the one baked into the public image; restoring a save
+# snapshot replaces it with the id Steam's stored login was created under.
+mkdir -p /run/dbus /var/lib/dbus || true
+rm -f /etc/machine-id /var/lib/dbus/machine-id || true
+dbus-uuidgen --ensure=/etc/machine-id || echo "[runpod_now][WARN] machine-id failed"
+ln -sf /etc/machine-id /var/lib/dbus/machine-id || true
 rm -f /run/dbus/pid || true
 dbus-daemon --system --fork || echo "[runpod_now][WARN] dbus-daemon failed"
 
@@ -69,31 +74,52 @@ touch "${PROFILE_FILE}" || echo "[runpod_now][WARN] touch profile failed"
 for env_line in \
     "export DISPLAY=${DISPLAY_VAL}" \
     "export XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL}" \
+    "export DBUS_SESSION_BUS_ADDRESS=unix:path=${XDG_RUNTIME_VAL}/bus" \
     "export PULSE_SERVER=unix:${PULSE_SOCKET_VAL}"; do
     grep -qxF "${env_line}" "${PROFILE_FILE}" 2>/dev/null || echo "${env_line}" >> "${PROFILE_FILE}" || echo "[runpod_now][WARN] append profile failed"
 done
 chown gamer:gamer "${PROFILE_FILE}" || echo "[runpod_now][WARN] chown profile failed"
 
-# 5. Prepare ephemeral /workspace for Steam library so games install onto spacious 120GB+ ephemeral disk
-mkdir -p /workspace/steam/steamapps /workspace/steam/compatdata /workspace/saves_staging /home/gamer/.local/share/Steam || echo "[runpod_now][WARN] mkdir workspace dirs failed"
-if [[ ! -L /home/gamer/.local/share/Steam/steamapps ]]; then
-    rm -rf /home/gamer/.local/share/Steam/steamapps || true
-    ln -s /workspace/steam/steamapps /home/gamer/.local/share/Steam/steamapps || echo "[runpod_now][WARN] symlink steamapps failed"
+# 5. Prepare the Steam library on /workspace
+STEAM_ROOT="/home/gamer/.local/share/Steam"
+LOCAL_DATA="/home/gamer/.local/share/runpod_now"
+mkdir -p /workspace/steam/steamapps /workspace/saves_staging "${STEAM_ROOT}" "${LOCAL_DATA}" || echo "[runpod_now][WARN] mkdir workspace dirs failed"
+if [[ ! -L "${STEAM_ROOT}/steamapps" ]]; then
+    rm -rf "${STEAM_ROOT}/steamapps" || true
+    ln -s /workspace/steam/steamapps "${STEAM_ROOT}/steamapps" || echo "[runpod_now][WARN] symlink steamapps failed"
 fi
-chown -R gamer:gamer /home/gamer/.local || echo "[runpod_now][WARN] chown /home/gamer/.local failed"
-chown -R gamer:gamer /workspace/steam /workspace/saves_staging || echo "[runpod_now][WARN] chown /workspace failed"
-if ! su - gamer -c "test -w /workspace/steam" >/dev/null 2>&1; then
-    chmod -R a+rwX /workspace/steam /workspace/saves_staging || echo "[runpod_now][WARN] chmod /workspace failed"
+# Proton prefixes and shader caches are thousands of small files. RunPod volumes can be network
+# storage (~150 files/s measured, vs ~9800/s on the container disk), so keep them local.
+# PERSISTENT_WORKSPACE=1 (network volume) keeps prefixes on the volume, where they outlive the pod.
+if [[ "${PERSISTENT_WORKSPACE:-0}" != "1" ]]; then
+    for dir in compatdata shadercache; do
+        mkdir -p "${LOCAL_DATA}/${dir}" || true
+        if [[ ! -e "/workspace/steam/steamapps/${dir}" ]]; then
+            ln -s "${LOCAL_DATA}/${dir}" "/workspace/steam/steamapps/${dir}" || echo "[runpod_now][WARN] symlink ${dir} failed"
+        fi
+    done
+fi
+# Never use `chown -R` here: on overlayfs it copies the whole preinstalled client into the pod layer.
+find /home/gamer/.local /home/gamer/.config \! -user gamer -exec chown -h gamer:gamer {} + || echo "[runpod_now][WARN] chown /home/gamer failed"
+chown gamer:gamer /workspace/steam /workspace/steam/steamapps /workspace/saves_staging || echo "[runpod_now][WARN] chown /workspace failed"
+if ! su - gamer -c "test -w /workspace/steam/steamapps" >/dev/null 2>&1; then
+    chmod a+rwX /workspace/steam /workspace/steam/steamapps /workspace/saves_staging || echo "[runpod_now][WARN] chmod /workspace failed"
 fi
 
 # 6. Start headless virtual X display & window manager for game capture (as gamer so MIT-SHM works)
 mkdir -p /tmp/.X11-unix || true
 chmod 1777 /tmp/.X11-unix || true
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}" || true
-su - gamer -c "Xvfb ${DISPLAY_VAL} -screen 0 ${STREAM_RESOLUTION:-1920x1080}x24 +extension RANDR +extension GLX >/tmp/xvfb.log 2>&1 &" || echo "[runpod_now][WARN] Xvfb start failed"
-sleep 1.5
-su - gamer -c "DISPLAY=${DISPLAY_VAL} xsetroot -solid '#141414'" >/dev/null 2>&1 || true
-su - gamer -c "DISPLAY=${DISPLAY_VAL} XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} openbox &" || echo "[runpod_now][WARN] openbox failed"
+su - gamer -c "Xvfb ${DISPLAY_VAL} -screen 0 ${STREAM_RESOLUTION:-1920x1080}x24 -noreset -nolisten tcp +extension RANDR +extension GLX >/tmp/xvfb.log 2>&1 &" || echo "[runpod_now][WARN] Xvfb start failed"
+for _ in $(seq 1 50); do
+    [[ -S "/tmp/.X11-unix/X${DISPLAY_NUM}" ]] && break
+    sleep 0.1
+done
+# Solid background, no screen blanking, and 1:1 mouse movement (X11 accelerates pointers by default).
+su - gamer -c "export DISPLAY=${DISPLAY_VAL}; xsetroot -solid '#141414'; xset s off; xset -dpms; xset m 1/1 0" >/dev/null 2>&1 || true
+rm -f "${XDG_RUNTIME_VAL}/bus" || true
+su - gamer -c "dbus-daemon --session --address=unix:path=${XDG_RUNTIME_VAL}/bus --fork --nopidfile" || echo "[runpod_now][WARN] session dbus failed"
+su - gamer -c "DISPLAY=${DISPLAY_VAL} XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} openbox >/tmp/openbox.log 2>&1 &" || echo "[runpod_now][WARN] openbox failed"
 
 # 7. Start PulseAudio virtual sink for Moonlight audio capture (-n skips default.pa auth conflicts)
 su - gamer -c "XDG_RUNTIME_DIR=${XDG_RUNTIME_VAL} pulseaudio -k" >/dev/null 2>&1 || true
@@ -111,7 +137,14 @@ su - gamer -c "${CREDS_CMD}" >/dev/null 2>&1 || echo "[runpod_now][WARN] sunshin
 echo "[runpod_now] Sunshine Web UI user configured (${SUNSHINE_USER_VAL})."
 
 # 9. Start Watchdog daemon (idle auto-shutdown + safety max session timer)
-(PYTHONPATH=/opt/runpod_now python3 -m runpod_now.agent.watchdog || echo "[runpod_now][WARN] watchdog exited") &
+(
+    # Billing depends on this process, so it is restarted for as long as the container lives.
+    while true; do
+        PYTHONPATH=/opt/runpod_now python3 -m runpod_now.agent.watchdog || true
+        echo "[runpod_now][WARN] watchdog exited; restarting"
+        sleep 5
+    done
+) &
 WATCHDOG_PID=$!
 echo "[runpod_now] Watchdog started (idle=${IDLE_TIMEOUT_MINUTES:-15}m, max=${MAX_SESSION_MINUTES:-240}m)."
 

@@ -36,7 +36,7 @@ from runpod_now.library import GameLibraryStore
 from runpod_now.moonlight import auto_pair_moonlight, find_moonlight_executable, launch_moonlight
 from runpod_now.providers.base import CloudGpuProvider
 from runpod_now.providers.runpod import RunPodProvider
-from runpod_now.session import SessionManager
+from runpod_now.session import SessionManager, default_transport_factory
 from runpod_now.state import StateStore
 from runpod_now.steam import (
     build_steam_openid_url,
@@ -44,6 +44,7 @@ from runpod_now.steam import (
     fetch_steam_storage_gb,
     verify_steam_openid_callback,
 )
+from runpod_now.sync.transport import RemoteTransport
 from runpod_now.sync.vault import SaveVault
 from runpod_now.tunnel import ensure_tunnel_for_pod, get_active_tunnel, stop_active_tunnel
 
@@ -147,6 +148,8 @@ class DashboardController:
         self._size_enrich_running: bool = False
         self._stop_event = threading.Event()
         self._checkpoint_thread: threading.Thread | None = None
+        self._game_status: dict[str, Any] | None = None
+        self._game_status_thread: threading.Thread | None = None
 
         if enable_auto_bootstrap:
             self._run_instant_local_bootstrap()
@@ -161,6 +164,12 @@ class DashboardController:
                 daemon=True,
             )
             self._checkpoint_thread.start()
+            self._game_status_thread = threading.Thread(
+                target=self._game_status_worker,
+                name="runpod-now-game-status",
+                daemon=True,
+            )
+            self._game_status_thread.start()
 
     def _run_instant_local_bootstrap(self) -> None:
         """Ensure config.yaml and embedded SSH keys exist immediately (<5ms, offline)."""
@@ -256,6 +265,43 @@ class DashboardController:
             vault=vault,
             log_fn=self.append_log,
         )
+
+    def _game_status_worker(self) -> None:
+        """Mirror the pod's Steam/game state (login, download progress, launch) into the UI."""
+        transport: RemoteTransport | None = None
+        pod_id: str | None = None
+        last_stage = ""
+        while not self._stop_event.wait(2.5):
+            active = self.state_store.get_active()
+            ready = active is not None and active.active and active.pod.public_ip and active.pod.ssh_port
+            if transport is not None and (not ready or active is None or active.pod.pod_id != pod_id):
+                transport.close()
+                transport = None
+            if not ready or active is None:
+                pod_id, last_stage = None, ""
+                with self._lock:
+                    self._game_status = None
+                continue
+            try:
+                if transport is None:
+                    transport = default_transport_factory(active.pod, self.load_cfg())
+                    pod_id = active.pod.pod_id
+                status = SessionManager.read_game_status(transport)
+            except Exception:  # pod is booting, or the network is briefly down
+                status = None
+                if transport is not None:
+                    transport.close()
+                    transport = None
+            with self._lock:
+                self._game_status = status
+            stage = str((status or {}).get("stage") or "")
+            if stage and stage != last_stage:
+                last_stage = stage
+                message = str((status or {}).get("message") or stage)
+                title = str((status or {}).get("title") or "")
+                self.append_log(f"Steam: {message}" + (f" — {title}" if title else ""))
+        if transport is not None:
+            transport.close()
 
     def _auto_checkpoint_worker(self) -> None:
         """Periodically backs up live game saves during active sessions."""
@@ -370,7 +416,7 @@ class DashboardController:
             if target_steam_app_id:
                 try:
                     cfg = self.load_cfg()
-                    self._make_manager(cfg).launch_remote_steam_game(target_steam_app_id)
+                    self._make_manager(cfg).launch_remote_steam_game(target_steam_app_id, game_title)
                 except Exception as exc:
                     self.append_log(f"Steam oyunu otomatik tetiklenemedi: {exc}")
             ok, msg = self.trigger_moonlight(
@@ -392,6 +438,7 @@ class DashboardController:
             default_app=app_target,
             game_title=game_title,
             target_steam_app_id=target_steam_app_id,
+            target_title=game_title,
         )
         if not started:
             raise RuntimeError("Başka bir oturum işlemi devam ediyor.")
@@ -621,6 +668,13 @@ class DashboardController:
                     else active.pod.sunshine_web_url()
                 ),
                 "tunnel_active": active_tunnel is not None,
+                "latency_ms": (
+                    round(active_tunnel.rtt_ms, 1)
+                    if active_tunnel is not None and active_tunnel.rtt_ms is not None
+                    else None
+                ),
+                "relay_direct": active_tunnel.is_direct if active_tunnel is not None else None,
+                "game": self._game_status,
                 "sunshine_user": str(active.metadata.get("sunshine_user") or "gamer"),
                 "sunshine_password": str(active.metadata.get("sunshine_password") or ""),
                 "moonlight_paired": bool(active.metadata.get("moonlight_paired", False)),
@@ -839,6 +893,7 @@ class DashboardController:
         default_app: str | None = None,
         game_title: str | None = None,
         target_steam_app_id: int | None = None,
+        target_title: str = "",
     ) -> bool:
         if game_title:
             with self._lock:
@@ -872,6 +927,7 @@ class DashboardController:
                 datacenter=datacenter or None,
                 auto_launch_moonlight=auto_launch_moonlight,
                 target_steam_app_id=target_steam_app_id,
+                target_title=target_title,
             )
             self.append_log(
                 f"Oturum hazır! Pod={res.session.pod.pod_id}, Host={res.moonlight_host}, "
@@ -939,7 +995,10 @@ class DashboardController:
                     endpoint = tunnel.moonlight_host
                     sun_web = tunnel.sunshine_web_url
             except Exception as tun_exc:
-                self.append_log(f"Yerel akış tüneli uyarısı ({tun_exc}); genel port kullanılıyor.")
+                # RunPod forwards no UDP: launching Moonlight without the tunnel can only time out.
+                msg = f"Akış tüneli kurulamadı: {tun_exc}"
+                self.append_log(msg)
+                return False, msg
         if not endpoint:
             return False, "Pod henüz bağlantı adresine sahip değil."
         with self._lock:

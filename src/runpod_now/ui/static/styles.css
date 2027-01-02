@@ -316,6 +316,29 @@ code.token-code {
   font-weight: 600;
 }
 
+.rig-dock-game {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.rig-dock-game[hidden],
+.rig-dock-game [hidden] {
+  display: none;
+}
+
+.rig-dock-game progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+
+.rig-dock-game-detail {
+  opacity: 0.75;
+}
+
 .rig-dock-actions {
   display: flex;
   gap: 6px;

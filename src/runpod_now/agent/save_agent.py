@@ -34,6 +34,14 @@ STEAM_CONFIG_FILES = (
     "config.vdf",
     "DialogConfig.vdf",
 )
+# Steam keeps the refresh token of a remembered login outside `config/`: (archive name, path in $HOME).
+STEAM_LOGIN_FILES = (
+    ("local.vdf", ".local/share/Steam/local.vdf"),
+    ("registry.vdf", ".steam/registry.vdf"),
+)
+MACHINE_ID_FILE = Path("/etc/machine-id")
+STEAM_STOP_FILE = Path("/tmp/runpod_now/steam_stop")
+GAME_CLOSE_WAIT_SEC = 12.0
 
 
 @dataclass
@@ -122,17 +130,21 @@ def _chown_recursive(path: Path, username: str) -> None:
     except KeyError:
         return
     uid, gid = pw.pw_uid, pw.pw_gid
-    try:
-        os.chown(path, uid, gid)
-    except OSError:
-        pass
+
+    def fix(target: str | Path) -> None:
+        # Even a no-op chown copies the file out of the image layer on overlayfs, so skip matches.
+        try:
+            st = os.lstat(target)
+            if (st.st_uid, st.st_gid) != (uid, gid):
+                os.chown(target, uid, gid, follow_symlinks=False)
+        except OSError:
+            pass
+
+    fix(path)
     if path.is_dir():
         for root, dirs, files in os.walk(path):
             for name in dirs + files:
-                try:
-                    os.chown(os.path.join(root, name), uid, gid)
-                except OSError:
-                    pass
+                fix(os.path.join(root, name))
 
 
 def _user_exists(username: str) -> bool:
@@ -222,6 +234,39 @@ def is_steam_running(run_cmd: Callable[..., subprocess.CompletedProcess[str]] = 
         return False
 
 
+def close_running_games(
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    steam_user: str | None = "gamer",
+    wait_sec: float = GAME_CLOSE_WAIT_SEC,
+) -> None:
+    """Ask open games to close like a click on the window's X, so they can write their saves."""
+
+    def game_windows() -> list[str]:
+        try:
+            res = run_cmd(
+                _wrap_as_user(["wmctrl", "-lx"], steam_user),
+                capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return [ln.split()[0] for ln in (res.stdout or "").splitlines() if "steam_app_" in ln]
+
+    windows = game_windows()
+    for window in windows:
+        try:
+            run_cmd(
+                _wrap_as_user(["wmctrl", "-i", "-c", window], steam_user),
+                capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    deadline = time.monotonic() + wait_sec
+    while windows and time.monotonic() < deadline:
+        sleep_fn(1.0)
+        windows = game_windows()
+
+
 def graceful_shutdown_steam(
     wait_sec: int = 90,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -232,10 +277,20 @@ def graceful_shutdown_steam(
 
     Returns True if Steam was not running or exited cleanly within wait_sec.
     """
+    try:  # tells the Steam supervisor not to start the client again
+        STEAM_STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STEAM_STOP_FILE.touch()
+    except OSError:
+        pass
     if not is_steam_running(run_cmd=run_cmd):
         return True
 
-    cmd = _wrap_as_user(["steam", "-shutdown"], steam_user)
+    close_running_games(run_cmd=run_cmd, sleep_fn=sleep_fn, steam_user=steam_user)
+    shim_dir = f"/home/{steam_user}/.local/share/runpod_now/steamrt"
+    cmd = _wrap_as_user(
+        ["env", f"STEAM_RUNTIME_STEAMRT={shim_dir}", "STEAM_FORCE_CLIENT=steamrt64", "steam", "-shutdown"],
+        steam_user,
+    )
     try:
         run_cmd(cmd, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=15)
     except Exception:
@@ -327,6 +382,13 @@ def run_ludusavi_restore(
     return True, warnings
 
 
+def _steam_login_path(steam_dir: Path, rel_path: str) -> Path:
+    """Resolve a `$HOME`-relative login file from `$HOME/.local/share/Steam` (or a test directory)."""
+    if steam_dir.parts[-3:] == (".local", "share", "Steam"):
+        return steam_dir.parents[2] / rel_path
+    return steam_dir / Path(rel_path).name
+
+
 def create_backup_snapshot(
     output_archive: Path,
     *,
@@ -379,6 +441,13 @@ def create_backup_snapshot(
                     src_file = cfg_src / fname
                     if src_file.is_file():
                         shutil.copy2(src_file, cfg_dst / fname)
+                for fname, rel_path in STEAM_LOGIN_FILES:
+                    src_file = _steam_login_path(steam_dir, rel_path)
+                    if src_file.is_file():
+                        shutil.copy2(src_file, cfg_dst / fname)
+                # The stored login token is bound to the machine it was created on.
+                if steam_home is None and MACHINE_ID_FILE.is_file():
+                    shutil.copy2(MACHINE_ID_FILE, cfg_dst / "machine-id")
 
             if sunshine_cfg_dir.exists():
                 sun_dst = staging / "sunshine_state"
@@ -491,7 +560,22 @@ def hydrate_from_snapshot(
                     shutil.copy2(src_file, dst_file)
                     os.chmod(dst_file, 0o600)
                     steam_cfg_restored = True
-            _chown_recursive(steam_dir, steam_user)
+            for fname, rel_path in STEAM_LOGIN_FILES:
+                src_file = cfg_src / fname
+                if src_file.is_file():
+                    dst_file = _steam_login_path(steam_dir, rel_path)
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, dst_file)
+                    os.chmod(dst_file, 0o600)
+                    _chown_recursive(dst_file, steam_user)
+                    steam_cfg_restored = True
+            machine_id = cfg_src / "machine-id"
+            if steam_home is None and machine_id.is_file():
+                try:
+                    MACHINE_ID_FILE.write_bytes(machine_id.read_bytes())
+                except OSError as exc:
+                    warnings.append(f"machine-id could not be restored: {exc}")
+            _chown_recursive(cfg_dst, steam_user)
 
         sun_src = staging / "sunshine_state"
         if sync_steam_config and sun_src.exists():

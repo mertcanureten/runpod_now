@@ -39,10 +39,13 @@ from runpod_now.providers.runpod import (
 from runpod_now.state import StateStore
 from runpod_now.sync.transport import ParamikoTransport, RemoteTransport
 from runpod_now.sync.vault import SaveVault
-from runpod_now.tunnel import ensure_tunnel_for_pod, stop_active_tunnel
+from runpod_now.tunnel import busy_local_ports, ensure_tunnel_for_pod, stop_active_tunnel
 
 REMOTE_HYDRATE_ARCHIVE = "/workspace/saves_staging/hydrate.tar.gz"
 REMOTE_BACKUP_ARCHIVE = "/workspace/saves_staging/backup.tar.gz"
+GAME_AGENT = "PYTHONPATH=/opt/runpod_now python3 -m runpod_now.agent.game_agent"
+# The provider-side kill switch fires only after the in-pod watchdog had time to back up saves.
+PROVIDER_TERMINATE_GRACE_MINUTES = 30
 TERMINATED_STATUSES = {"EXITED", "TERMINATED", "DEAD", "STOPPED"}
 
 
@@ -96,6 +99,7 @@ class SessionManager:
         moonlight_pairer: Callable[..., tuple[bool, str]] | None = None,
         log_fn: Callable[[str], None] = lambda _msg: None,
         skip_preflight: bool = False,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self._provider = provider
@@ -115,6 +119,7 @@ class SessionManager:
             self.moonlight_pairer = None
         self.log = log_fn
         self.skip_preflight = skip_preflight
+        self.clock = clock
         self._op_lock = threading.RLock()
         self._recent_boot_failures: dict[tuple[str, str], float] = {}
 
@@ -146,6 +151,14 @@ class SessionManager:
                 self.log(f"Uygulama içi SSH anahtar çifti otomatik oluşturuldu ({priv_gen.name}).")
             if not pub_gen:
                 raise ValueError("SSH anahtar çifti otomatik oluşturulamadı.")
+        if self.transport_factory is default_transport_factory and not self.config.provider.resolved_tailscale_key():
+            busy = busy_local_ports()
+            if busy:
+                raise ValueError(
+                    f"Yayın için gereken yerel portlar başka bir uygulama tarafından kullanılıyor: "
+                    f"{', '.join(map(str, busy))}. Bu bilgisayarda açık olan Sunshine veya ikinci bir "
+                    "runpod_now penceresini kapatıp tekrar deneyin."
+                )
 
     def reconcile_active_session(self) -> SessionRecord | None:
         """Sync local active session state against actual RunPod pod status.
@@ -175,6 +188,8 @@ class SessionManager:
                 active.estimated_cost_usd = active.current_estimated_cost(now)
                 active.metadata["end_reason"] = "terminated_remotely"
                 self.state.archive_active(active)
+                if self.transport_factory is default_transport_factory:
+                    stop_active_tunnel()
                 return None
 
             # Keep cached tailscale_ip & price if API omits costPerHr momentarily
@@ -189,12 +204,27 @@ class SessionManager:
             self.state.set_active(active)
             return active
 
+    def _uses_network_volume(self) -> bool:
+        storage = self.config.storage
+        return storage.mode == StorageMode.NETWORK_VOLUME and bool(storage.network_volume_id)
+
+    def _disk_layouts(self, net_vol_id: str | None) -> list[tuple[int, int]]:
+        """Return `(container_gb, volume_gb)` layouts, best first.
+
+        RunPod may back a pod volume with network storage that is ~5x slower for large files and ~60x
+        slower for small ones than the container disk. Ephemeral sessions therefore put the games on
+        the container disk, and use a separate volume only if no machine offers such a large one.
+        """
+        container, volume = self.config.storage.container_disk_gb, self.config.storage.ephemeral_volume_gb
+        if net_vol_id:
+            return [(container, volume)]
+        return [(container + volume, 0), (container, volume)]
+
     def _build_env(
         self,
         *,
         sunshine_user: str | None = None,
         sunshine_pass: str | None = None,
-        target_steam_app_id: int | None = None,
     ) -> dict[str, str]:
         env: dict[str, str] = {
             "STREAM_RESOLUTION": f"{self.config.moonlight.width}x{self.config.moonlight.height}",
@@ -202,8 +232,8 @@ class SessionManager:
             "MAX_SESSION_MINUTES": str(self.config.safety.max_session_minutes),
             "ENABLE_SELF_TERMINATE": "1" if self.config.safety.enable_remote_self_terminate else "0",
         }
-        if target_steam_app_id:
-            env["TARGET_STEAM_APP_ID"] = str(int(target_steam_app_id))
+        if self._uses_network_volume():
+            env["PERSISTENT_WORKSPACE"] = "1"
         if sunshine_user:
             env["SUNSHINE_USER"] = sunshine_user
         if sunshine_pass:
@@ -230,7 +260,6 @@ class SessionManager:
         cloud_type: CloudType | None = None,
         sunshine_user: str | None = None,
         sunshine_pass: str | None = None,
-        target_steam_app_id: int | None = None,
     ) -> PodInfo:
         """Try explicit datacenter or iterate through allowed EU datacenters if one has no stock."""
         if explicit_datacenter:
@@ -244,10 +273,11 @@ class SessionManager:
         env = self._build_env(
             sunshine_user=sunshine_user,
             sunshine_pass=sunshine_pass,
-            target_steam_app_id=target_steam_app_id,
         )
+        layouts = self._disk_layouts(net_vol_id)
+        attempts = [(dc, *layouts[0]) for dc in candidates] + [(candidates[-1], *alt) for alt in layouts[1:]]
         last_exc: Exception | None = None
-        for dc in candidates:
+        for dc, container_gb, volume_gb in attempts:
             label = dc or "auto"
             self.log(f"Deploying ephemeral pod {pod_name} on {offer.display_name} ({target_cloud.value} / {label})...")
             spec = PodLaunchSpec(
@@ -255,11 +285,16 @@ class SessionManager:
                 gpu_id=offer.gpu_id,
                 docker_image=self.config.provider.docker_image,
                 cloud_type=target_cloud,
-                container_disk_gb=self.config.storage.container_disk_gb,
-                ephemeral_volume_gb=self.config.storage.ephemeral_volume_gb,
+                container_disk_gb=container_gb,
+                ephemeral_volume_gb=volume_gb,
                 network_volume_id=net_vol_id,
                 datacenter_id=dc,
                 env=env,
+                terminate_after_minutes=(
+                    self.config.safety.max_session_minutes + PROVIDER_TERMINATE_GRACE_MINUTES
+                    if self.config.safety.enable_remote_self_terminate
+                    else None
+                ),
             )
             try:
                 return self.provider.create_pod(spec)
@@ -412,6 +447,29 @@ class SessionManager:
             raise RuntimeError(f"Remote save hydration failed (exit={res.exit_code}): {res.stderr or res.stdout}")
         return manifest.snapshot_id
 
+    def _start_remote_steam(self, transport: RemoteTransport, app_id: int | None, title: str = "") -> None:
+        """Start Steam under its supervisor; with an AppID also install and launch that game.
+
+        Must run after hydration: Steam reads its login files only once, at startup.
+        """
+        if app_id:
+            cmd = f"{GAME_AGENT} request --app-id {int(app_id)} --title {shlex.quote(title)}"
+        else:
+            cmd = f"{GAME_AGENT} ensure"
+        res = transport.run(f"{cmd} </dev/null", timeout_sec=30)
+        if res.exit_code != 0:
+            raise RuntimeError(f"Steam başlatılamadı: {(res.stderr or res.stdout).strip()[-300:]}")
+
+    @staticmethod
+    def read_game_status(transport: RemoteTransport) -> dict[str, object] | None:
+        """Return the pod's live Steam/game status, or None when it is not available yet."""
+        res = transport.run("cat /tmp/runpod_now/game_status.json 2>/dev/null", timeout_sec=10)
+        try:
+            data = json.loads(res.stdout or "")
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
     def _make_ssh_pin_submitter(
         self,
         transport: RemoteTransport,
@@ -534,9 +592,9 @@ class SessionManager:
             )
             transport.run(reload_cmd, timeout_sec=15)
 
-        deadline = time.monotonic() + max(2.0, timeout_sec)
+        deadline = self.clock() + max(2.0, timeout_sec)
         last_http, last_https = http_code, https_code
-        while time.monotonic() < deadline:
+        while self.clock() < deadline:
             self.sleep_fn(2.0)
             res = transport.run(probe_cmd, timeout_sec=15)
             parsed = parse_probe(res.stdout or "")
@@ -581,8 +639,12 @@ class SessionManager:
             cmd_parts.extend(["--extra-path", extra])
 
         self.log("Uzaktan save yedeği alınıyor (Ludusavi + Steam Cloud kontrolü)...")
-        quoted_cmd = "PYTHONPATH=/opt/runpod_now " + " ".join(shlex.quote(p) for p in cmd_parts) + " </dev/null"
-        res = transport.run(quoted_cmd, timeout_sec=180)
+        # A checkpoint runs while the game is on screen, so it must not take CPU time away from it.
+        nice = "" if graceful_shutdown else "nice -n 19 "
+        quoted_cmd = (
+            f"PYTHONPATH=/opt/runpod_now {nice}" + " ".join(shlex.quote(p) for p in cmd_parts) + " </dev/null"
+        )
+        res = transport.run(quoted_cmd, timeout_sec=300)
         if res.exit_code != 0:
             raise RuntimeError(f"Remote save backup failed (exit={res.exit_code}): {res.stderr or res.stdout}")
 
@@ -671,6 +733,7 @@ class SessionManager:
         datacenter: str | None = None,
         auto_launch_moonlight: bool | None = None,
         target_steam_app_id: int | None = None,
+        target_title: str = "",
     ) -> UpResult:
         """Provision ephemeral GPU pod, hydrate saves, and optionally launch Moonlight."""
         with self._op_lock:
@@ -758,6 +821,7 @@ class SessionManager:
             pair_ok = True
             pair_msg = ""
             active_tunnel = None
+            tunnel_error = ""
             tried_labels: list[str] = []
             last_err: Exception | None = None
             boot_attempts = 0
@@ -781,7 +845,6 @@ class SessionManager:
                         cloud_type=cand_cloud,
                         sunshine_user=sunshine_user,
                         sunshine_pass=sunshine_pass,
-                        target_steam_app_id=target_steam_app_id,
                     )
                 except Exception as exc:
                     last_err = exc
@@ -897,6 +960,12 @@ class SessionManager:
                         session.last_snapshot_id = hydrated_id
                         self.state.set_active(session)
 
+                        # Steam boots while Sunshine and Moonlight are being set up.
+                        try:
+                            self._start_remote_steam(transport, target_steam_app_id, target_title)
+                        except RuntimeError as steam_exc:
+                            # Sunshine starts Steam again on connect, so the pod is still usable.
+                            self.log(f"UYARI: {steam_exc}")
                         self._ensure_sunshine_ready(
                             transport,
                             sunshine_user,
@@ -917,8 +986,12 @@ class SessionManager:
                                     log_fn=self.log,
                                 )
                             except Exception as tun_exc:
+                                # Without the tunnel there is no UDP path, so Moonlight could only time out.
                                 active_tunnel = None
-                                self.log(f"Yerel akış tüneli uyarısı ({tun_exc}); genel port kullanılıyor.")
+                                tunnel_error = (
+                                    f"Akış tüneli kurulamadı ({tun_exc}). Sunucu açık; 'Oyna' ile tekrar deneyin."
+                                )
+                                self.log(tunnel_error)
 
                         endpoint = (
                             active_tunnel.moonlight_host
@@ -932,6 +1005,7 @@ class SessionManager:
                         )
                         if (
                             should_launch
+                            and not tunnel_error
                             and endpoint
                             and self.moonlight_pairer is not None
                             and sunshine_pass
@@ -1023,7 +1097,9 @@ class SessionManager:
             launched = False
             msg = "Otomatik başlatma kapalı."
             if should_launch and moonlight_host:
-                if pair_attempted and not pair_ok:
+                if tunnel_error:
+                    msg = tunnel_error
+                elif pair_attempted and not pair_ok:
                     launched = False
                     msg = pair_msg
                 else:
@@ -1038,31 +1114,24 @@ class SessionManager:
                 moonlight_message=msg,
             )
 
-    def launch_remote_steam_game(self, steam_app_id: int) -> tuple[bool, str]:
-        """Trigger automatic install/launch of a Steam AppID on the active cloud pod via SSH."""
+    def launch_remote_steam_game(self, steam_app_id: int, title: str = "") -> tuple[bool, str]:
+        """Install (if needed) and launch a Steam AppID on the active cloud pod via SSH."""
         app_id = int(steam_app_id)
         if app_id <= 0:
             return False, "Geçersiz Steam AppID."
         session = self.reconcile_active_session()
         if session is None or not session.active:
             return False, "Aktif oyun oturumu bulunamadı."
+        label = title or f"AppID {app_id}"
         transport = self.transport_factory(session.pod, self.config)
         try:
-            cmd = (
-                f"printf '%s\\n' {app_id} > /tmp/runpod_now_target_appid && "
-                "chmod 644 /tmp/runpod_now_target_appid && "
-                "su - gamer -c "
-                f"{shlex.quote(f'DISPLAY=:99 XDG_RUNTIME_DIR=/tmp/runtime-gamer PULSE_SERVER=unix:/tmp/runtime-gamer/pulse/native nohup /usr/local/bin/launch-steam.sh steam://rungameid/{app_id} >/tmp/steam_launch.log 2>&1 &')}"
-            )
-            res = transport.run(cmd, timeout_sec=15)
-            if res.exit_code == 0:
-                self.log(f"Sunucuda Steam oyunu başlatılıyor (AppID={app_id})...")
-                return True, f"Steam oyunu başlatılıyor (AppID={app_id})"
-            return False, (res.stderr or res.stdout or f"exit={res.exit_code}").strip()
+            self._start_remote_steam(transport, app_id, title)
         except Exception as exc:
             return False, f"Steam oyunu tetiklenemedi: {exc}"
         finally:
             transport.close()
+        self.log(f"Sunucuda Steam oyunu başlatılıyor ({label})...")
+        return True, f"Steam oyunu başlatılıyor ({label})"
 
     def sync_checkpoint(self, note: str = "manual-checkpoint") -> SyncManifest:
         """Pull an incremental save snapshot from the currently running pod without closing the game."""

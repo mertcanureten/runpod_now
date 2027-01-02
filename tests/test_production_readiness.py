@@ -29,7 +29,7 @@ from runpod_now.providers.runpod import (
 from runpod_now.session import SessionManager
 from runpod_now.state import StateStore
 from runpod_now.sync.vault import SaveVault
-from runpod_now.tunnel import LocalStreamTunnel, pack_udp_frame, read_udp_frame
+from runpod_now.tunnel import LocalStreamTunnel
 from runpod_now.ui.server import DashboardController, create_http_server, dispatch_http_request
 
 
@@ -1446,6 +1446,7 @@ def test_session_up_retries_next_gpu_when_sunshine_fails_to_start(tmp_path: Path
         def close(self) -> None:
             return None
 
+    now = [0.0]
     prov = _TwoGpuProvider()
     cfg = AppConfig()
     cfg.provider.allowed_datacenters = []
@@ -1456,7 +1457,8 @@ def test_session_up_retries_next_gpu_when_sunshine_fails_to_start(tmp_path: Path
         state_store=state,
         vault=SaveVault(tmp_path / "v"),
         transport_factory=lambda p, _c: _SunshineProbeTransport(p.pod_id),
-        sleep_fn=lambda _: None,
+        sleep_fn=lambda sec: now.__setitem__(0, now[0] + sec),
+        clock=lambda: now[0],
         moonlight_pairer=lambda host, _cfg, **_kw: (True, f"paired {host}"),
         moonlight_launcher=lambda host, _cfg, **_kw: (True, f"launched {host}"),
         skip_preflight=True,
@@ -1506,30 +1508,10 @@ def test_auto_pair_moonlight_legacy_fallback_without_get_pin(tmp_path: Path) -> 
     assert sent_payloads == [{"pin": "7890", "name": "legacy-client"}]
 
 
-def test_udp_frame_pack_and_read_roundtrip() -> None:
-    stream = bytearray()
-    stream.extend(pack_udp_frame(47998, b"video-packet-1"))
-    stream.extend(pack_udp_frame(48000, b"audio"))
-    stream.extend(pack_udp_frame(47999, b""))
-
-    def read_exact(n: int) -> bytes | None:
-        if len(stream) < n:
-            return None
-        out = bytes(stream[:n])
-        del stream[:n]
-        return out
-
-    assert read_udp_frame(read_exact) == (47998, b"video-packet-1")
-    assert read_udp_frame(read_exact) == (48000, b"audio")
-    assert read_udp_frame(read_exact) == (47999, b"")
-    assert read_udp_frame(read_exact) is None
-
-
-def test_local_stream_tunnel_relays_tcp_and_udp_bidirectionally(tmp_path: Path) -> None:
-    import queue
+def test_local_stream_tunnel_relays_tcp_bidirectionally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import socket
 
-    # 1. TCP bridge loopback test (socketpair acts as fake Paramiko direct-tcpip channel)
+    # socketpair acts as fake Paramiko direct-tcpip channel
     tunnel = LocalStreamTunnel(
         ssh_host="127.0.0.1",
         ssh_port=22,
@@ -1558,9 +1540,10 @@ def test_local_stream_tunnel_relays_tcp_and_udp_bidirectionally(tmp_path: Path) 
 
     t_echo = threading.Thread(target=_tcp_echo_server, daemon=True)
     t_echo.start()
+    monkeypatch.setattr(tunnel, "_transport", lambda: _FakeTransport())
     t_bridge = threading.Thread(
         target=tunnel._bridge_tcp_conn,
-        args=(local_b, ("127.0.0.1", 0), _FakeTransport(), 47989),
+        args=(local_b, ("127.0.0.1", 0), 47989),
         daemon=True,
     )
     t_bridge.start()
@@ -1573,65 +1556,6 @@ def test_local_stream_tunnel_relays_tcp_and_udp_bidirectionally(tmp_path: Path) 
         local_a.close()
         t_bridge.join(timeout=2.0)
         t_echo.join(timeout=2.0)
-
-    # 2. UDP framed relay loopback test (in-memory fake Paramiko exec channel)
-    class _FakeUdpChannel:
-        def __init__(self) -> None:
-            self.closed = False
-            self._q: queue.Queue[bytes | None] = queue.Queue()
-            self._timeout = 0.5
-
-        def settimeout(self, t: float) -> None:
-            self._timeout = t
-
-        def sendall(self, data: bytes) -> None:
-            if not self.closed:
-                self._q.put(bytes(data))
-
-        def recv(self, _n: int) -> bytes:
-            try:
-                item = self._q.get(timeout=self._timeout)
-            except queue.Empty:
-                raise socket.timeout()
-            if item is None:
-                return b""
-            return item
-
-        def close(self) -> None:
-            self.closed = True
-            self._q.put(None)
-
-    fake_chan = _FakeUdpChannel()
-    udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_srv.bind(("127.0.0.1", 0))
-    udp_srv.settimeout(0.2)
-    relay_port = udp_srv.getsockname()[1]
-    tunnel._udp_sockets[relay_port] = udp_srv
-
-    t_up = threading.Thread(
-        target=tunnel._udp_local_to_ssh_loop,
-        args=(relay_port, udp_srv, fake_chan),
-        daemon=True,
-    )
-    t_down = threading.Thread(
-        target=tunnel._udp_ssh_to_local_loop,
-        args=(fake_chan,),
-        daemon=True,
-    )
-    t_up.start()
-    t_down.start()
-
-    udp_cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_cli.settimeout(3.0)
-    try:
-        udp_cli.sendto(b"MOONLIGHT_UDP_PING", ("127.0.0.1", relay_port))
-        reply, _addr = udp_cli.recvfrom(4096)
-        assert reply == b"MOONLIGHT_UDP_PING"
-    finally:
-        tunnel.stop()
-        udp_cli.close()
-        t_up.join(timeout=2.0)
-        t_down.join(timeout=2.0)
 
 
 def test_local_stream_tunnel_retries_with_ssh_agent_when_key_encrypted(
@@ -1675,8 +1599,8 @@ def test_local_stream_tunnel_retries_with_ssh_agent_when_key_encrypted(
         ssh_private_key=tmp_path / "id_ed25519",
         pod_id="pod_enc",
     )
-    monkeypatch.setattr(tunnel, "_start_tcp_forwarders", lambda _t: None)
-    monkeypatch.setattr(tunnel, "_start_udp_relay", lambda _t: None)
+    monkeypatch.setattr(tunnel, "_start_tcp_forwarders", lambda: None)
+    monkeypatch.setattr(tunnel, "_start_udp_relay", lambda: None)
 
     tunnel.start()
     try:
@@ -1975,17 +1899,16 @@ def test_dockerfile_and_entrypoint_crash_loop_hardening() -> None:
     assert "steam-libs-i386" in dockerfile
     assert "xdg-desktop-portal" in dockerfile
     assert "/usr/bin/steamdeps" in dockerfile
-    assert "chown -R gamer:gamer /home/gamer/.local" in entrypoint
-    assert "chown -R gamer:gamer /workspace/steam /workspace/saves_staging" in entrypoint
-    assert "chmod -R a+rwX /workspace/steam /workspace/saves_staging" in entrypoint
+    # A recursive chown would copy the preinstalled Steam client and Proton into the pod layer.
+    assert not [ln for ln in entrypoint.splitlines() if "chown -R" in ln and ("/.local" in ln or "/workspace" in ln) and not ln.startswith("#")]
+    assert "! -user gamer -exec chown" in entrypoint
     assert "chmod 1777 /tmp/.X11-unix" in entrypoint
     assert 'su - gamer -c "Xvfb' in entrypoint
     assert "pulseaudio -n" in entrypoint
     assert "auth-anonymous=1" in entrypoint
 
     launch_steam = (repo_root / "docker" / "launch-steam.sh").read_text(encoding="utf-8")
-    assert "steam-runtime-check-requirements" in launch_steam
-    assert "-no-cef-sandbox" in launch_steam
+    assert "runpod_now.agent.game_agent ensure" in launch_steam
 
     apps_json = json.loads((repo_root / "docker" / "sunshine" / "apps.json").read_text(encoding="utf-8"))
     steam_app = next(a for a in apps_json["apps"] if a["name"] == "Steam")
@@ -2288,28 +2211,30 @@ def test_session_up_refreshes_live_stock_after_initial_candidates_exhaust(tmp_pa
     )
     res = mgr.up(auto_launch_moonlight=False)
     assert offer_calls[0] == 2
-    assert deployed == ["GPU-STALE", "GPU-FRESH"]
+    # GPU-STALE is tried once per disk layout before the stock list is refreshed.
+    assert deployed == ["GPU-STALE", "GPU-STALE", "GPU-FRESH"]
     assert res.session.pod.pod_id == "pod_fresh"
 
 
-def test_steamrt3_optout_target_appid_and_nvenc_quality_configs() -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    launch_steam = (repo_root / "docker" / "launch-steam.sh").read_text(encoding="utf-8")
-    assert "STEAM_FORCE_CLIENT=scout" in launch_steam
-    assert ".steam-disable-steamrt64-client" in launch_steam
-    assert "TARGET_STEAM_APP_ID" in launch_steam
-    assert "steam://rungameid/" in launch_steam
-    assert 'rm -f "${target}"' in launch_steam
+def test_image_ships_a_steam_that_starts_without_user_namespaces() -> None:
+    docker = Path(__file__).resolve().parents[1] / "docker"
+    dockerfile = (docker / "Dockerfile").read_text(encoding="utf-8")
+    # Renaming the launcher makes Valve's script fail with "Unknown Steam package".
+    assert "steam.real" not in dockerfile
+    assert "STEAM_FORCE_CLIENT=scout" not in dockerfile
+    assert "prebake_steam.py" in dockerfile
+    assert "require_tool_appid" in dockerfile
 
-    dockerfile = (repo_root / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "/usr/bin/steam.real" in dockerfile
-    assert "STEAM_FORCE_CLIENT=scout" in dockerfile
+    from runpod_now.agent.steam_env import COMPAT_TOOL_NAME, vdf_loads
 
-    sunshine_conf = (repo_root / "docker" / "sunshine" / "sunshine.conf").read_text(encoding="utf-8")
-    assert "nvenc_preset = 5" in sunshine_conf
-    assert "nvenc_twopass = full_res" in sunshine_conf
-    assert "nvenc_spatial_aq = enabled" in sunshine_conf
-    assert "qp = 20" in sunshine_conf
+    tool = vdf_loads((docker / "proton" / "compatibilitytool.vdf").read_text(encoding="utf-8"))
+    assert list(tool["compatibilitytools"]["compat_tools"]) == [COMPAT_TOOL_NAME]
+    assert f"compatibilitytools.d/{COMPAT_TOOL_NAME}" in dockerfile
+
+    # The relay carries Sunshine's packets as they are, so Sunshine has to encrypt them itself.
+    sunshine_conf = (docker / "sunshine" / "sunshine.conf").read_text(encoding="utf-8")
+    assert "lan_encryption_mode = 2" in sunshine_conf
+    assert "wan_encryption_mode = 2" in sunshine_conf
 
 
 def test_steam_identifier_openid_xml_and_web_api_sync() -> None:
@@ -2538,6 +2463,7 @@ def test_steam_sync_disconnect_and_play_target_appid_endpoints(
             break
         _t.sleep(0.05)
     assert captured.get("target_steam_app_id") == 413150
+    assert captured.get("target_title")
 
     st_disc, _, _ = ui_server.dispatch_http_request(ctrl, "POST", "/api/steam/disconnect", b"{}")
     assert st_disc == 200

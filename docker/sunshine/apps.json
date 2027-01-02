@@ -1,7 +1,5 @@
 {
   "env": {
-    "STEAM_COMPAT_CLIENT_INSTALL_PATH": "/home/gamer/.local/share/Steam",
-    "STEAM_COMPAT_DATA_PATH": "/workspace/steam/compatdata",
     "GTK_A11Y": "none"
   },
   "apps": [

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -453,6 +454,9 @@ class RunPodProvider:
         }
         if spec.datacenter_id:
             pod_input["dataCenterId"] = spec.datacenter_id
+        if spec.terminate_after_minutes:
+            deadline = datetime.now(timezone.utc) + timedelta(minutes=spec.terminate_after_minutes)
+            pod_input["terminateAfter"] = deadline.strftime("%Y-%m-%dT%H:%M:%SZ")
         if spec.network_volume_id:
             pod_input["networkVolumeId"] = spec.network_volume_id
 

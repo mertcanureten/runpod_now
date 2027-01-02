@@ -738,6 +738,64 @@
     if (active) {
       updateLiveTickers();
     }
+    renderGameStatus(active);
+  }
+
+  const STEAM_STAGE_BADGES = {
+    starting_steam: ["warn", "Steam açılıyor"],
+    awaiting_login: ["warn", "Giriş bekleniyor"],
+    queued: ["warn", "Sırada"],
+    downloading: ["warn", "İndiriliyor"],
+    launching: ["warn", "Başlatılıyor"],
+    running: ["pos", "Oynanıyor"],
+    ready: ["pos", "Yayında"],
+    exited: ["", "Oyun kapandı"],
+    stopped: ["", "Steam kapalı"],
+    error: ["neg", "Hata"]
+  };
+
+  function formatEta(seconds) {
+    if (seconds == null) return "";
+    if (seconds < 90) return "1 dk";
+    const minutes = Math.round(seconds / 60);
+    return minutes < 60 ? (minutes + " dk") : (Math.floor(minutes / 60) + " sa " + (minutes % 60) + " dk");
+  }
+
+  function renderGameStatus(active) {
+    const box = document.getElementById("dockGame");
+    const game = active && active.game;
+    const latency = active && active.latency_ms != null ? ("Gecikme " + Math.round(active.latency_ms) + " ms") : "";
+    box.hidden = !game && !latency;
+    if (box.hidden) return;
+
+    const downloading = Boolean(game && game.stage === "downloading");
+    const title = game && game.title ? (game.title + ": ") : "";
+    document.getElementById("dockGameMessage").textContent = game ? (title + (game.message || "")) : "";
+
+    const bar = document.getElementById("dockGameProgress");
+    bar.hidden = !downloading;
+    if (downloading && game.percent != null) {
+      bar.value = game.percent;
+    } else {
+      bar.removeAttribute("value");
+    }
+
+    const details = [];
+    if (downloading) {
+      if (game.percent != null) details.push("%" + Math.floor(game.percent));
+      if (game.bytes_total) details.push((game.bytes_total / 1e9).toFixed(1) + " GB");
+      if (game.speed_bps) details.push((game.speed_bps / 1e6).toFixed(0) + " MB/sn");
+      if (game.eta_sec != null) details.push("kalan " + formatEta(game.eta_sec));
+    }
+    if (latency) details.push(latency);
+    document.getElementById("dockGameDetail").textContent = details.join(" · ");
+
+    const badge = game && STEAM_STAGE_BADGES[game.stage];
+    if (badge) {
+      const el = document.getElementById("dockBadge");
+      el.className = "pill" + (badge[0] ? " " + badge[0] : "");
+      el.textContent = badge[1];
+    }
   }
 
   function updateLiveTickers() {

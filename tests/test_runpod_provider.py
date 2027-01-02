@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -118,11 +119,15 @@ def test_create_ephemeral_pod_and_parse_ports() -> None:
             network_volume_id=None,
             datacenter_id="EU-RO-1",
             env={"IDLE_TIMEOUT_MINUTES": "15"},
+            terminate_after_minutes=270,
         )
     )
 
     assert "networkVolumeId" not in captured_input
     assert captured_input["volumeInGb"] == 120
+    kill_at = datetime.strptime(captured_input["terminateAfter"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    assert timedelta(minutes=268) < kill_at - datetime.now(timezone.utc) <= timedelta(minutes=270)
+    assert "47995/tcp" in captured_input["ports"]
     assert pod.pod_id == "pod_xyz789"
     assert pod.public_ip == "203.0.113.10"
     assert pod.ssh_port == 31022
