@@ -765,6 +765,12 @@
     const box = document.getElementById("dockGame");
     const game = active && active.game;
     const latency = active && active.latency_ms != null ? ("Gecikme " + Math.round(active.latency_ms) + " ms") : "";
+    if (active) {
+      const badge = (game && STEAM_STAGE_BADGES[game.stage]) || ["pos", "Yayında"];
+      const el = document.getElementById("dockBadge");
+      el.className = "pill" + (badge[0] ? " " + badge[0] : "");
+      el.textContent = badge[1];
+    }
     box.hidden = !game && !latency;
     if (box.hidden) return;
 
@@ -789,13 +795,6 @@
     }
     if (latency) details.push(latency);
     document.getElementById("dockGameDetail").textContent = details.join(" · ");
-
-    const badge = game && STEAM_STAGE_BADGES[game.stage];
-    if (badge) {
-      const el = document.getElementById("dockBadge");
-      el.className = "pill" + (badge[0] ? " " + badge[0] : "");
-      el.textContent = badge[1];
-    }
   }
 
   function updateLiveTickers() {
@@ -1450,6 +1449,16 @@
 
   /* ---------- User Actions ---------- */
   async function playGameById(gameId) {
+    const items = (state.overview && state.overview.library && state.overview.library.items) || [];
+    const game = items.find(function (g) { return g.game_id === gameId; });
+    if (game && game.compat_warning) {
+      const accepted = await askConfirm({
+        title: game.title + " çalışmayabilir",
+        message: game.compat_warning,
+        confirmLabel: "Yine de başlat"
+      });
+      if (!accepted) return;
+    }
     const preset = currentStreamPreset();
     try {
       const res = await api("/api/library/play", "POST", {

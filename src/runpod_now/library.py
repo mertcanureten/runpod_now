@@ -14,6 +14,18 @@ from pydantic import BaseModel, Field
 from runpod_now.config import default_data_dir
 from runpod_now.models import SyncManifest
 
+# Popular titles whose anti-cheat rejects Linux/Proton ("Denied", plus the Hyperion- and RICOCHET-style
+# "Broken" ones). Source: github.com/AreWeAntiCheatYet/AreWeAntiCheatYet (MIT), January 2027.
+ANTICHEAT_BLOCKED_APP_IDS = frozenset({
+    252490, 271590, 359550, 578080, 736220, 760160, 1085660, 1172470, 1238810, 1238840, 1262240, 1517290,
+    1811260, 1849250, 1922010, 1928420, 1938090, 2073620, 2140330, 2488620, 2641470, 2669320, 2705130,
+    2807960, 3065800, 3230400, 3606480,
+})
+ANTICHEAT_WARNING = (
+    "Bu oyunun hile koruması Linux sunucularını reddediyor. Oyun hiç açılmayabilir veya yalnızca "
+    "çevrimdışı modu çalışabilir; sunucu ücreti yine de işler."
+)
+
 DEMO_GAME_IDS = {"cyberpunk-2077", "elden-ring", "baldurs-gate-3", "witcher-3"}
 
 
@@ -205,6 +217,7 @@ class GameLibraryStore:
                         if g.estimated_install_gb is None
                         else (g.estimated_install_gb <= max(1, ephemeral_volume_gb - 8))
                     ),
+                    "compat_warning": ANTICHEAT_WARNING if g.steam_app_id in ANTICHEAT_BLOCKED_APP_IDS else None,
                     "has_verified_save": matched_snap is not None,
                     "matched_snapshot_id": matched_snap.snapshot_id if matched_snap else None,
                     "matched_saved_at": matched_snap.created_at.isoformat() if matched_snap else None,

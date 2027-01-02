@@ -52,3 +52,14 @@ def test_state_store_lifecycle(tmp_path: Path) -> None:
     doc = store.load()
     assert len(doc.history) == 1
     assert doc.history[0].session_id == "sess_1"
+
+
+def test_library_warns_about_games_whose_anticheat_rejects_linux(tmp_path: Path) -> None:
+    from runpod_now.library import GameLibraryStore
+
+    store = GameLibraryStore(tmp_path / "library.json")
+    store.upsert_game(title="Apex Legends", steam_app_id=1172470)
+    store.upsert_game(title="Stardew Valley", steam_app_id=413150)
+    warnings = {g["title"]: g["compat_warning"] for g in store.list_enriched([], ephemeral_volume_gb=120)}
+    assert warnings["Apex Legends"]
+    assert warnings["Stardew Valley"] is None
