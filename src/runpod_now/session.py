@@ -320,13 +320,15 @@ class SessionManager:
         self,
         pod_id: str,
         timeout_sec: int = 420,
-        no_runtime_timeout_sec: int = 150,
+        # A machine that never saw the image downloads 2+ GB first (measured: 145 s).
+        no_runtime_timeout_sec: int = 300,
     ) -> PodInfo:
         started_wait = time.monotonic()
         deadline = started_wait + max(5, timeout_sec)
         no_rt_limit = min(max(5, no_runtime_timeout_sec), max(5, timeout_sec))
         last_pod: PodInfo | None = None
         last_logged_status: str | None = None
+        told_about_download = False
         while time.monotonic() < deadline:
             pod = self.provider.get_pod(pod_id)
             if pod is not None:
@@ -343,6 +345,9 @@ class SessionManager:
                     raise RuntimeError(f"Pod {pod_id} makinesi public IP desteklemiyor.")
                 if pod.status.upper() == "RUNNING" and pod.public_ip and pod.ssh_port:
                     return pod
+                if not told_about_download and time.monotonic() - started_wait > 20:
+                    told_about_download = True
+                    self.log("Sunucu oyun imajını indiriyor (2 GB); ilk açılış 1-3 dakika sürebilir.")
                 if (
                     pod.status.upper() == "RUNNING"
                     and pod.uptime_seconds is not None

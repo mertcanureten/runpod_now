@@ -59,10 +59,12 @@ refute in_pod grep -qE 'tick failed|error' /tmp/runpod_now/game_agent.log
 
 echo "--- Proton runs a Windows program without a container runtime"
 expect proton-Windows_NT in_pod su - gamer -c '
-    export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.local/share/Steam STEAM_COMPAT_DATA_PATH=/tmp/smoke-prefix
+    export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.local/share/Steam STEAM_COMPAT_DATA_PATH=/tmp/compatdata/480
     mkdir -p "$STEAM_COMPAT_DATA_PATH"
     timeout 120 "$STEAM_COMPAT_CLIENT_INSTALL_PATH/compatibilitytools.d/runpod-proton/proton" \
         waitforexitandrun cmd /c "echo proton-%OS%> C:\\ok.txt"
+    # Proton returns while the program is still starting; Steam itself tracks the whole process tree.
+    for _ in $(seq 1 60); do [ -s "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/ok.txt" ] && break; sleep 1; done
     cat "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/ok.txt"'
 
 echo "--- stream relay starts once and runs unprivileged"

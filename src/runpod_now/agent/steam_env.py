@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import urllib.request
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -218,6 +219,42 @@ def steam_client_env(shim_dir: Path, base: dict[str, str] | None = None) -> dict
     env.pop("LD_LIBRARY_PATH", None)
     env.pop("LD_PRELOAD", None)
     return env
+
+
+_CLIENT_MANIFEST_URL = "https://client-update.steamstatic.com/steam_client_steamrt64"
+
+
+def _client_version(manifest: str) -> str | None:
+    match = re.search(r'"version"\s+"(\d+)"', manifest)
+    return match.group(1) if match else None
+
+
+def fetch_latest_client_manifest() -> str:
+    with urllib.request.urlopen(_CLIENT_MANIFEST_URL, timeout=4) as res:  # noqa: S310 (fixed https URL)
+        return res.read(1 << 20).decode("utf-8", errors="replace")
+
+
+def skip_needless_client_update(steam_root: Path, fetch: Callable[[], str] = fetch_latest_client_manifest) -> bool:
+    """Keep Steam from downloading the client it already has. Returns whether the updater is skipped.
+
+    Steam records the kernel it was installed under and downloads all ~500 MB again under another one,
+    so the client baked into the image would be fetched on most pods. A really newer client is allowed.
+    """
+    try:
+        installed = _client_version((steam_root / "package/steam_client_steamrt64.manifest").read_text())
+    except OSError:
+        installed = None
+    try:
+        latest = _client_version(fetch()) or installed
+    except Exception:  # offline or a broken answer: the installed client is the best there is
+        latest = installed
+    skip = installed is not None and latest == installed
+    config = steam_root / "steam.cfg"
+    if skip:
+        config.write_text("BootStrapperInhibitAll=enable\nBootStrapperForceSelfUpdate=disable\n")
+    else:
+        config.unlink(missing_ok=True)
+    return skip
 
 
 # --------------------------------------------------------------------------------------

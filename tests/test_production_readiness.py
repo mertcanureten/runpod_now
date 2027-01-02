@@ -1997,7 +1997,7 @@ def test_wait_for_pod_network_default_no_runtime_timeout_is_150s() -> None:
     import inspect
 
     sig = inspect.signature(SessionManager._wait_for_pod_network)
-    assert sig.parameters["no_runtime_timeout_sec"].default == 150
+    assert sig.parameters["no_runtime_timeout_sec"].default == 300
 
 
 def test_session_up_deprioritizes_recently_failed_gpu_on_retry(tmp_path: Path) -> None:

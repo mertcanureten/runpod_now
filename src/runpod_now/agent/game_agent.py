@@ -127,6 +127,7 @@ class SteamControl:
 
     def start(self) -> None:
         steam_env.ensure_client_runtime_shim(self.root, self.shim_dir)
+        steam_env.skip_needless_client_update(self.root)
         # steam.sh opens this log itself once running; a fresh session must not read stale state.
         (self.root / "logs" / "connection_log.txt").unlink(missing_ok=True)
         log = STEAM_LOG.open("ab")

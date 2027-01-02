@@ -274,3 +274,25 @@ def test_steam_ui_check_survives_a_dead_x_server() -> None:
         raise subprocess.TimeoutExpired(cmd, 5)
 
     assert steam_env.steam_window_visible({}, hangs) is False
+
+
+@pytest.mark.parametrize(
+    ("latest", "skipped"),
+    [('"version" "100"', True), ('"version" "101"', False), ("<html>captive portal</html>", True), (None, True)],
+)
+def test_client_update_is_skipped_only_when_steam_is_current(tmp_path: Path, latest: str | None, skipped: bool) -> None:
+    def fetch() -> str:
+        if latest is None:
+            raise OSError("offline")
+        return latest
+
+    (tmp_path / "package").mkdir()
+    (tmp_path / "package/steam_client_steamrt64.manifest").write_text('"steamrt64"\n{\n\t"version"\t\t"100"\n}')
+    (tmp_path / "steam.cfg").write_text("stale")
+    assert steam_env.skip_needless_client_update(tmp_path, fetch) is skipped
+    config = tmp_path / "steam.cfg"
+    assert ("BootStrapperInhibitAll=enable" in config.read_text()) if skipped else not config.exists()
+
+
+def test_client_update_runs_when_no_client_is_installed(tmp_path: Path) -> None:
+    assert steam_env.skip_needless_client_update(tmp_path, lambda: '"version" "100"') is False
