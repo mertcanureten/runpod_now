@@ -59,7 +59,7 @@ class ProviderConfig(BaseModel):
     api_key: str = ""
     docker_image: str = DEFAULT_DOCKER_IMAGE
     allowed_datacenters: list[str] = Field(
-        default_factory=lambda: ["EU-RO-1", "EU-CZ-1", "EU-SE-1", "EU-NL-1", "EU-FR-1"]
+        default_factory=lambda: ["EU-RO-1", "EU-CZ-1", "EU-SE-1", "EU-NL-1", "EU-FR-1", "EUR-IS-1"]
     )
     gpu_preferences: list[str] = Field(
         default_factory=lambda: [
@@ -70,6 +70,7 @@ class ProviderConfig(BaseModel):
             "NVIDIA L4",
             "NVIDIA RTX A5000",
             "NVIDIA RTX A4000",
+            "NVIDIA RTX 2000 Ada Generation",
         ]
     )
     max_hourly_price_usd: float = 0.55

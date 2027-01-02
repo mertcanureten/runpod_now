@@ -2062,3 +2062,231 @@ def test_paramiko_transport_wait_ready_aborts_immediately() -> None:
     t = ParamikoTransport(host="127.0.0.1", port=1, connect_timeout_sec=1)
     with pytest.raises(RuntimeError, match="crash loop detected"):
         t.wait_ready(timeout_sec=30, abort_check=lambda: "crash loop detected")
+
+
+def test_wait_for_pod_network_default_no_runtime_timeout_is_150s() -> None:
+    import inspect
+
+    sig = inspect.signature(SessionManager._wait_for_pod_network)
+    assert sig.parameters["no_runtime_timeout_sec"].default == 150
+
+
+def test_session_up_deprioritizes_recently_failed_gpu_on_retry(tmp_path: Path) -> None:
+    deployed: list[str] = []
+    terminated: list[str] = []
+    attempt = [0]
+
+    class _CooldownProvider(RunPodProvider):
+        def __init__(self) -> None:
+            self.api_key = "test-key"
+
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
+            if cloud_type != CloudType.COMMUNITY:
+                return []
+            return [
+                GpuOffer(
+                    gpu_id="GPU-A",
+                    display_name="GPU A",
+                    vram_gb=24,
+                    community_price_usd=0.30,
+                    available=True,
+                    stock_status="Low",
+                ),
+                GpuOffer(
+                    gpu_id="GPU-B",
+                    display_name="GPU B",
+                    vram_gb=24,
+                    community_price_usd=0.35,
+                    available=True,
+                    stock_status="Low",
+                ),
+            ]
+
+        def create_pod(self, spec: PodLaunchSpec):
+            deployed.append(spec.gpu_id)
+            attempt[0] += 1
+            return PodInfo(
+                pod_id=f"pod_{attempt[0]}",
+                name=spec.name,
+                status="RUNNING",
+                gpu_name=spec.gpu_id,
+                hourly_price_usd=0.30,
+                public_ip="203.0.113.10",
+                ssh_port=22022,
+                ports=[PortMapping(private_port=22, public_port=22022, ip="203.0.113.10")],
+            )
+
+        def get_pod(self, pod_id: str):
+            return PodInfo(
+                pod_id=pod_id,
+                name="n",
+                status="RUNNING",
+                public_ip="203.0.113.10",
+                ssh_port=22022,
+                ports=[PortMapping(private_port=22, public_port=22022, ip="203.0.113.10")],
+            )
+
+        def list_pods(self):
+            return []
+
+        def terminate_pod(self, pod_id: str):
+            terminated.append(pod_id)
+            return True
+
+    class _FakeTransport:
+        def __init__(self, should_fail: bool) -> None:
+            self.should_fail = should_fail
+
+        def wait_ready(self, timeout_sec: int = 300) -> None:
+            if self.should_fail:
+                raise RuntimeError("SSH crash loop")
+
+        def run(self, command: str, timeout_sec: int = 180):
+            from runpod_now.sync.transport import CommandResult
+            return CommandResult(exit_code=0, stdout="RUNPOD_SUNSHINE:200:200:1\n", stderr="")
+
+        def upload_file(self, local_path: Path, remote_path: str) -> None:
+            return None
+
+        def download_file(self, remote_path: str, local_path: Path) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    cfg = AppConfig()
+    cfg.provider.allowed_datacenters = []
+    cfg.provider.gpu_preferences = ["GPU-A", "GPU-B"]
+    cfg.provider.max_hourly_price_usd = 0.55
+    cfg.provider.min_vram_gb = 16
+    state = StateStore(tmp_path / "state.json")
+    mgr = SessionManager(
+        cfg,
+        provider=_CooldownProvider(),
+        state_store=state,
+        vault=SaveVault(tmp_path / "v"),
+        transport_factory=lambda p, _c: _FakeTransport(should_fail=(p.gpu_name in ("GPU-A", "GPU A"))),
+        sleep_fn=lambda _: None,
+        skip_preflight=True,
+    )
+    # First up(): tries GPU-A (fails), immediately falls over to GPU-B (succeeds)
+    res1 = mgr.up(auto_launch_moonlight=False)
+    assert deployed == ["GPU-A", "GPU-B"]
+    assert terminated == ["pod_1"]
+    assert res1.session.pod.gpu_name == "GPU B"
+
+    # End session, then verify second up() tries GPU-B FIRST because GPU-A is on cooldown
+    state.archive_active(res1.session)
+    deployed.clear()
+    res2 = mgr.up(auto_launch_moonlight=False)
+    assert deployed == ["GPU-B"]
+    assert res2.session.pod.gpu_name == "GPU B"
+
+
+def test_session_up_refreshes_live_stock_after_initial_candidates_exhaust(tmp_path: Path) -> None:
+    offer_calls = [0]
+    deployed: list[str] = []
+
+    class _RefreshProvider(RunPodProvider):
+        def __init__(self) -> None:
+            self.api_key = "test-key"
+
+        def list_gpu_offers(self, cloud_type: CloudType = CloudType.COMMUNITY):
+            if cloud_type == CloudType.COMMUNITY:
+                offer_calls[0] += 1
+                if offer_calls[0] == 1:
+                    return [
+                        GpuOffer(
+                            gpu_id="GPU-STALE",
+                            display_name="GPU Stale",
+                            vram_gb=24,
+                            community_price_usd=0.30,
+                            available=True,
+                            stock_status="Low",
+                        )
+                    ]
+                return [
+                    GpuOffer(
+                        gpu_id="GPU-STALE",
+                        display_name="GPU Stale",
+                        vram_gb=24,
+                        community_price_usd=0.30,
+                        available=True,
+                        stock_status="Low",
+                    ),
+                    GpuOffer(
+                        gpu_id="GPU-FRESH",
+                        display_name="GPU Fresh",
+                        vram_gb=24,
+                        community_price_usd=0.32,
+                        available=True,
+                        stock_status="Medium",
+                    ),
+                ]
+            return []
+
+        def create_pod(self, spec: PodLaunchSpec):
+            deployed.append(spec.gpu_id)
+            if spec.gpu_id == "GPU-STALE":
+                raise RuntimeError("no stock")
+            return PodInfo(
+                pod_id="pod_fresh",
+                name=spec.name,
+                status="RUNNING",
+                gpu_name="GPU Fresh",
+                hourly_price_usd=0.32,
+                public_ip="203.0.113.20",
+                ssh_port=22022,
+                ports=[PortMapping(private_port=22, public_port=22022, ip="203.0.113.20")],
+            )
+
+        def get_pod(self, pod_id: str):
+            return PodInfo(
+                pod_id=pod_id,
+                name="n",
+                status="RUNNING",
+                public_ip="203.0.113.20",
+                ssh_port=22022,
+                ports=[PortMapping(private_port=22, public_port=22022, ip="203.0.113.20")],
+            )
+
+        def list_pods(self):
+            return []
+
+        def terminate_pod(self, pod_id: str):
+            return True
+
+    class _OkTransport:
+        def wait_ready(self, timeout_sec: int = 300) -> None:
+            return None
+
+        def run(self, command: str, timeout_sec: int = 180):
+            from runpod_now.sync.transport import CommandResult
+            return CommandResult(exit_code=0, stdout="RUNPOD_SUNSHINE:200:200:1\n", stderr="")
+
+        def upload_file(self, local_path: Path, remote_path: str) -> None:
+            return None
+
+        def download_file(self, remote_path: str, local_path: Path) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    cfg = AppConfig()
+    cfg.provider.allowed_datacenters = []
+    cfg.provider.max_hourly_price_usd = 0.55
+    cfg.provider.min_vram_gb = 16
+    mgr = SessionManager(
+        cfg,
+        provider=_RefreshProvider(),
+        state_store=StateStore(tmp_path / "state.json"),
+        vault=SaveVault(tmp_path / "v"),
+        transport_factory=lambda _p, _c: _OkTransport(),
+        sleep_fn=lambda _: None,
+        skip_preflight=True,
+    )
+    res = mgr.up(auto_launch_moonlight=False)
+    assert offer_calls[0] == 2
+    assert deployed == ["GPU-STALE", "GPU-FRESH"]
+    assert res.session.pod.pod_id == "pod_fresh"

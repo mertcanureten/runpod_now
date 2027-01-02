@@ -116,6 +116,7 @@ class SessionManager:
         self.log = log_fn
         self.skip_preflight = skip_preflight
         self._op_lock = threading.RLock()
+        self._recent_boot_failures: dict[tuple[str, str], float] = {}
 
     @property
     def provider(self) -> CloudGpuProvider:
@@ -265,7 +266,7 @@ class SessionManager:
         self,
         pod_id: str,
         timeout_sec: int = 420,
-        no_runtime_timeout_sec: int = 240,
+        no_runtime_timeout_sec: int = 150,
     ) -> PodInfo:
         started_wait = time.monotonic()
         deadline = started_wait + max(5, timeout_sec)
@@ -598,6 +599,60 @@ class SessionManager:
             )
         return manifest
 
+    def _deprioritize_recent_failures(
+        self,
+        candidates: list[tuple[GpuOffer, CloudType]],
+        *,
+        ttl_sec: float = 600.0,
+    ) -> list[tuple[GpuOffer, CloudType]]:
+        now = time.monotonic()
+        expired = [k for k, ts in self._recent_boot_failures.items() if (now - ts) >= ttl_sec]
+        for k in expired:
+            self._recent_boot_failures.pop(k, None)
+        if not self._recent_boot_failures:
+            return candidates
+        return sorted(
+            candidates,
+            key=lambda item: 1 if (item[0].gpu_id, item[1].value) in self._recent_boot_failures else 0,
+        )
+
+    def _collect_gpu_candidates(
+        self,
+        provider: CloudGpuProvider,
+        primary_cloud: CloudType,
+        alt_cloud: CloudType,
+    ) -> tuple[list[tuple[GpuOffer, CloudType]], list[GpuOffer], list[GpuOffer]]:
+        candidates: list[tuple[GpuOffer, CloudType]] = []
+        primary_offers = provider.list_gpu_offers(primary_cloud)
+        if not primary_offers and not isinstance(provider, RunPodProvider):
+            raise RuntimeError("No GPU offers available from provider")
+        primary_ranked = rank_eligible_gpus_from_offers(
+            primary_offers,
+            preferences=self.config.provider.gpu_preferences,
+            max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
+            min_vram_gb=self.config.provider.min_vram_gb,
+            cloud_type=primary_cloud,
+        )
+        candidates.extend((o, primary_cloud) for o in primary_ranked)
+
+        alt_offers: list[GpuOffer] = []
+        if isinstance(provider, RunPodProvider):
+            try:
+                alt_offers = provider.list_gpu_offers(alt_cloud)
+            except Exception:
+                alt_offers = []
+            if not primary_offers and not alt_offers:
+                raise RuntimeError("No GPU offers available from provider")
+            alt_ranked = rank_eligible_gpus_from_offers(
+                alt_offers,
+                preferences=self.config.provider.gpu_preferences,
+                max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
+                min_vram_gb=self.config.provider.min_vram_gb,
+                cloud_type=alt_cloud,
+            )
+            candidates.extend((o, alt_cloud) for o in alt_ranked)
+        return candidates, primary_offers, alt_offers
+
     def up(
         self,
         *,
@@ -634,34 +689,10 @@ class SessionManager:
                 )
                 gpu_candidates.append((chosen, primary_cloud))
             else:
-                primary_offers = provider.list_gpu_offers(primary_cloud)
-                if not primary_offers and not isinstance(provider, RunPodProvider):
-                    raise RuntimeError("No GPU offers available from provider")
-                primary_ranked = rank_eligible_gpus_from_offers(
-                    primary_offers,
-                    preferences=self.config.provider.gpu_preferences,
-                    max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
-                    min_vram_gb=self.config.provider.min_vram_gb,
-                    cloud_type=primary_cloud,
+                gpu_candidates, primary_offers, alt_offers = self._collect_gpu_candidates(
+                    provider, primary_cloud, alt_cloud
                 )
-                gpu_candidates.extend((o, primary_cloud) for o in primary_ranked)
-
                 if isinstance(provider, RunPodProvider):
-                    try:
-                        alt_offers = provider.list_gpu_offers(alt_cloud)
-                    except Exception:
-                        alt_offers = []
-                    if not primary_offers and not alt_offers:
-                        raise RuntimeError("No GPU offers available from provider")
-                    alt_ranked = rank_eligible_gpus_from_offers(
-                        alt_offers,
-                        preferences=self.config.provider.gpu_preferences,
-                        max_hourly_price_usd=self.config.provider.max_hourly_price_usd,
-                        min_vram_gb=self.config.provider.min_vram_gb,
-                        cloud_type=alt_cloud,
-                    )
-                    gpu_candidates.extend((o, alt_cloud) for o in alt_ranked)
-
                     if not gpu_candidates:
                         in_stock_alternatives: list[tuple[float, GpuOffer, CloudType]] = []
                         for c_type, c_offers in ((primary_cloud, primary_offers), (alt_cloud, alt_offers)):
@@ -691,7 +722,7 @@ class SessionManager:
                     # Non-RunPod provider test fakes with a single offer lacking price/vram filters
                     gpu_candidates.append((primary_offers[0], primary_cloud))
 
-            gpu_candidates = gpu_candidates[:6]
+            gpu_candidates = self._deprioritize_recent_failures(gpu_candidates)[:12]
 
             session_id = uuid.uuid4().hex[:10]
             pod_name = f"runpod-now-{session_id}"
@@ -718,11 +749,16 @@ class SessionManager:
             tried_labels: list[str] = []
             last_err: Exception | None = None
             boot_attempts = 0
-            max_boot_attempts = 3 if (not gpu_override and len(gpu_candidates) > 1) else 1
+            max_boot_attempts = 4 if (not gpu_override and len(gpu_candidates) > 1) else 1
+            attempted_keys: set[tuple[str, str]] = set()
+            stock_refreshed = False
+            idx = 0
 
-            for cand_offer, cand_cloud in gpu_candidates:
-                if boot_attempts >= max_boot_attempts:
-                    break
+            while idx < len(gpu_candidates) and boot_attempts < max_boot_attempts:
+                cand_offer, cand_cloud = gpu_candidates[idx]
+                idx += 1
+                cand_key = (cand_offer.gpu_id, cand_cloud.value)
+                attempted_keys.add(cand_key)
                 tried_labels.append(f"{cand_offer.display_name} ({cand_cloud.value})")
                 try:
                     pod = self._deploy_with_datacenter_fallback(
@@ -740,6 +776,26 @@ class SessionManager:
                         f"GPU {cand_offer.display_name} ({cand_cloud.value}) başlatılamadı; "
                         "sıradaki stoktaki GPU deneniyor..."
                     )
+                    if (
+                        idx >= len(gpu_candidates)
+                        and not stock_refreshed
+                        and isinstance(provider, RunPodProvider)
+                        and not gpu_override
+                        and boot_attempts < max_boot_attempts
+                    ):
+                        stock_refreshed = True
+                        self.log("Anlık GPU stokları yenileniyor; yeni uygun GPU deneniyor...")
+                        try:
+                            refreshed, _, _ = self._collect_gpu_candidates(provider, primary_cloud, alt_cloud)
+                            refreshed = [
+                                item for item in self._deprioritize_recent_failures(refreshed)
+                                if (item[0].gpu_id, item[1].value) not in attempted_keys
+                            ][:6]
+                            if refreshed:
+                                gpu_candidates.extend(refreshed)
+                                max_boot_attempts = max(max_boot_attempts, 4)
+                        except Exception:
+                            pass
                     continue
 
                 boot_attempts += 1
@@ -772,6 +828,7 @@ class SessionManager:
                     self.state.set_active(session)
                 except Exception as exc:
                     last_err = exc
+                    self._recent_boot_failures[cand_key] = time.monotonic()
                     self.log(f"Pod {pod.pod_id} ağ hatası ({exc}); fatura yazmaması için siliniyor...")
                     try:
                         provider.terminate_pod(pod.pod_id)
@@ -780,6 +837,24 @@ class SessionManager:
                     if boot_attempts < max_boot_attempts:
                         self.log("Sıradaki uygun GPU deneniyor...")
                         pod = None
+                        if (
+                            idx >= len(gpu_candidates)
+                            and not stock_refreshed
+                            and isinstance(provider, RunPodProvider)
+                            and not gpu_override
+                        ):
+                            stock_refreshed = True
+                            self.log("Anlık GPU stokları yenileniyor; yeni uygun GPU deneniyor...")
+                            try:
+                                refreshed, _, _ = self._collect_gpu_candidates(provider, primary_cloud, alt_cloud)
+                                refreshed = [
+                                    item for item in self._deprioritize_recent_failures(refreshed)
+                                    if (item[0].gpu_id, item[1].value) not in attempted_keys
+                                ][:6]
+                                if refreshed:
+                                    gpu_candidates.extend(refreshed)
+                            except Exception:
+                                pass
                         continue
                     session.active = False
                     session.ended_at = datetime.now(timezone.utc)
@@ -872,6 +947,7 @@ class SessionManager:
                         transport.close()
                 except Exception as exc:
                     last_err = exc
+                    self._recent_boot_failures[cand_key] = time.monotonic()
                     self.log(f"Kurulum hatası ({exc}); yarım kalan pod {pod.pod_id} fatura yazmaması için siliniyor...")
                     try:
                         provider.terminate_pod(pod.pod_id)
@@ -880,6 +956,24 @@ class SessionManager:
                     if boot_attempts < max_boot_attempts:
                         self.log("Sıradaki uygun GPU deneniyor...")
                         pod = None
+                        if (
+                            idx >= len(gpu_candidates)
+                            and not stock_refreshed
+                            and isinstance(provider, RunPodProvider)
+                            and not gpu_override
+                        ):
+                            stock_refreshed = True
+                            self.log("Anlık GPU stokları yenileniyor; yeni uygun GPU deneniyor...")
+                            try:
+                                refreshed, _, _ = self._collect_gpu_candidates(provider, primary_cloud, alt_cloud)
+                                refreshed = [
+                                    item for item in self._deprioritize_recent_failures(refreshed)
+                                    if (item[0].gpu_id, item[1].value) not in attempted_keys
+                                ][:6]
+                                if refreshed:
+                                    gpu_candidates.extend(refreshed)
+                            except Exception:
+                                pass
                         continue
                     session.active = False
                     session.ended_at = datetime.now(timezone.utc)
