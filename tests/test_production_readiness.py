@@ -2542,3 +2542,56 @@ def test_steam_sync_disconnect_and_play_target_appid_endpoints(
     st_disc, _, _ = ui_server.dispatch_http_request(ctrl, "POST", "/api/steam/disconnect", b"{}")
     assert st_disc == 200
     assert ctrl.get_overview()["steam"]["connected"] is False
+
+
+def test_steam_storage_size_parsing_and_library_size_enrichment(tmp_path: Path) -> None:
+    from runpod_now.library import GameLibraryStore, LibraryDocument, LibraryGame
+    from runpod_now.steam import parse_storage_gb_from_requirements
+
+    assert parse_storage_gb_from_requirements({"minimum": "<li><strong>Storage:</strong> 85 GB available space</li>"}) == 85
+    assert parse_storage_gb_from_requirements({"minimum": "Hard Drive: 500 MB free space"}) == 1
+    assert parse_storage_gb_from_requirements({"minimum": "Disk Space: 1.2 TB available"}) == 1229
+    assert parse_storage_gb_from_requirements([]) is None
+    assert parse_storage_gb_from_requirements({"minimum": "No storage listed"}) is None
+
+    store = GameLibraryStore(tmp_path / "library.json")
+    # Simulate legacy Steam game imported with hardcoded 40 GB placeholder
+    store.save(
+        LibraryDocument(
+            games=[
+                LibraryGame(
+                    game_id="steam-730",
+                    title="Counter-Strike 2",
+                    steam_app_id=730,
+                    source="steam",
+                    estimated_install_gb=40,
+                    size_checked=False,
+                    playtime_hours=100.0,
+                )
+            ]
+        )
+    )
+    assert store.pending_steam_size_app_ids() == [730]
+
+    # Newly synced games default to None (not fake 40 GB)
+    store.sync_steam_games(
+        [
+            {"app_id": 730, "title": "Counter-Strike 2", "playtime_hours": 100.0},
+            {"app_id": 648800, "title": "Raft", "playtime_hours": 40.0},
+        ],
+        replace_demo_games=False,
+    )
+    by_id = {g.steam_app_id: g for g in store.load().games}
+    assert by_id[730].estimated_install_gb is None
+    assert by_id[648800].estimated_install_gb is None
+    assert set(store.pending_steam_size_app_ids()) == {730, 648800}
+
+    # Updating real sizes persists them and clears pending queue
+    updated = store.update_steam_sizes({730: 85, 648800: 10})
+    assert updated == 2
+    by_id = {g.steam_app_id: g for g in store.load().games}
+    assert by_id[730].estimated_install_gb == 85
+    assert by_id[730].size_checked is True
+    assert by_id[648800].estimated_install_gb == 10
+    assert by_id[648800].size_checked is True
+    assert store.pending_steam_size_app_ids() == []

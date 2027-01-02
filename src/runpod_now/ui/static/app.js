@@ -849,7 +849,7 @@
         return [
           g.game_id, g.title, g.genre, g.cover_url || "", g.accent_seed || 1,
           g.moonlight_app || "Steam", g.steam_app_id || 0, g.estimated_install_gb,
-          Boolean(g.fits_ephemeral_disk), Boolean(g.has_verified_save), Boolean(g.pinned)
+          Boolean(g.size_checked), Boolean(g.fits_ephemeral_disk), Boolean(g.has_verified_save), Boolean(g.pinned)
         ];
       })
     ]);
@@ -867,9 +867,11 @@
       const savePill = g.has_verified_save
         ? '<span class="pill pos">Yerel kayıt hazır</span>'
         : '<span class="pill">Steam Cloud</span>';
-      const diskText = g.fits_ephemeral_disk
-        ? (g.estimated_install_gb + " GB · Disk uygun")
-        : (g.estimated_install_gb + " GB · Ayarlardan diski büyütün");
+      const diskText = (g.estimated_install_gb != null && g.estimated_install_gb > 0)
+        ? (g.fits_ephemeral_disk
+          ? (g.estimated_install_gb + " GB · Disk uygun")
+          : (g.estimated_install_gb + " GB · Ayarlardan diski büyütün"))
+        : ((!g.size_checked && g.steam_app_id) ? "Disk boyutu alınıyor..." : "Boyut bilgisi yok");
       const playLabel = active ? "Hemen Bağlan" : "Oyna";
 
       return (
@@ -1769,7 +1771,7 @@
           document.getElementById("gameFormAppId").value = found.steam_app_id != null ? String(found.steam_app_id) : "";
           document.getElementById("gameFormTarget").value = found.moonlight_app || "Steam";
           document.getElementById("gameFormGenre").value = found.genre || "";
-          document.getElementById("gameFormGb").value = String(found.estimated_install_gb || 35);
+          document.getElementById("gameFormGb").value = found.estimated_install_gb != null ? String(found.estimated_install_gb) : "";
           document.getElementById("gameFormNotes").value = found.notes || "";
           document.getElementById("gameFormPinned").checked = Boolean(found.pinned);
           document.getElementById("gameDialog").showModal();
@@ -1964,7 +1966,9 @@
           steam_app_id: document.getElementById("gameFormAppId").value || null,
           moonlight_app: document.getElementById("gameFormTarget").value,
           genre: document.getElementById("gameFormGenre").value || "Steam Proton",
-          estimated_install_gb: Number(document.getElementById("gameFormGb").value) || 35,
+          estimated_install_gb: document.getElementById("gameFormGb").value.trim()
+            ? Number(document.getElementById("gameFormGb").value)
+            : null,
           notes: document.getElementById("gameFormNotes").value.trim(),
           pinned: document.getElementById("gameFormPinned").checked
         });

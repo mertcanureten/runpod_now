@@ -41,6 +41,7 @@ from runpod_now.state import StateStore
 from runpod_now.steam import (
     build_steam_openid_url,
     fetch_steam_owned_games,
+    fetch_steam_storage_gb,
     verify_steam_openid_callback,
 )
 from runpod_now.sync.vault import SaveVault
@@ -143,6 +144,7 @@ class DashboardController:
         self._bootstrap_percent: int = 100
         self._bootstrap_message: str = "Hazır"
         self._bootstrap_error: str | None = None
+        self._size_enrich_running: bool = False
         self._stop_event = threading.Event()
         self._checkpoint_thread: threading.Thread | None = None
 
@@ -150,6 +152,7 @@ class DashboardController:
             self._run_instant_local_bootstrap()
             self.start_moonlight_bootstrap_if_needed()
             self.refresh_account_balance(force=True)
+            self.start_steam_size_enrichment()
 
         if enable_auto_checkpoint_loop:
             self._checkpoint_thread = threading.Thread(
@@ -321,13 +324,15 @@ class DashboardController:
     def upsert_library_game(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_appid = payload.get("steam_app_id")
         steam_app_id = int(raw_appid) if str(raw_appid or "").strip().isdigit() else None
+        raw_gb = payload.get("estimated_install_gb")
+        est_gb = int(raw_gb) if raw_gb not in (None, "", 0) else None
         game = self.library_store.upsert_game(
             game_id=payload.get("game_id"),
             title=str(payload.get("title") or ""),
             steam_app_id=steam_app_id,
             moonlight_app=str(payload.get("moonlight_app") or "Steam"),
             genre=str(payload.get("genre") or "Steam Proton"),
-            estimated_install_gb=int(payload.get("estimated_install_gb") or 40),
+            estimated_install_gb=est_gb,
             pinned=bool(payload.get("pinned", False)),
             notes=str(payload.get("notes") or ""),
         )
@@ -419,6 +424,7 @@ class DashboardController:
         self.append_log(
             f"Steam kütüphanesi senkronize edildi: {result.persona_name} ({imported} oyun)"
         )
+        self.start_steam_size_enrichment()
         total_items = len(self.library_store.load().games)
         return {
             "ok": True,
@@ -429,6 +435,44 @@ class DashboardController:
             "total_library": total_items,
             "source": result.source,
         }
+
+    def start_steam_size_enrichment(self) -> bool:
+        """Fetch real Steam Store storage sizes in the background and cache them in library.json."""
+        pending = self.library_store.pending_steam_size_app_ids()
+        if not pending:
+            return False
+        with self._lock:
+            if self._size_enrich_running:
+                return False
+            self._size_enrich_running = True
+
+        def worker() -> None:
+            import httpx
+
+            client = httpx.Client(
+                timeout=12.0,
+                headers={"User-Agent": "runpod-now/1.0 (+https://github.com/mertcanureten/runpod_now)"},
+            )
+            batch: dict[int, int | None] = {}
+            try:
+                for app_id in pending:
+                    if self._stop_event.is_set():
+                        break
+                    gb = fetch_steam_storage_gb(app_id, http_client=client)
+                    batch[app_id] = gb
+                    if len(batch) >= 5:
+                        self.library_store.update_steam_sizes(batch)
+                        batch.clear()
+                    time.sleep(0.25)
+                if batch:
+                    self.library_store.update_steam_sizes(batch)
+            finally:
+                client.close()
+                with self._lock:
+                    self._size_enrich_running = False
+
+        threading.Thread(target=worker, name="runpod-now-steam-sizes", daemon=True).start()
+        return True
 
     def disconnect_steam(self) -> dict[str, Any]:
         cfg = self.load_cfg()

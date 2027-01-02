@@ -12,10 +12,12 @@ Supports:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -30,6 +32,11 @@ _APP_BLOCK_RE = re.compile(r'"(\d{2,8})"\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}')
 _PLAYTIME_RE = re.compile(r'"Playtime"\s*"(\d+)"')
 _LAST_PLAYED_RE = re.compile(r'"LastPlayed"\s*"(\d+)"')
 _APPMANIFEST_RE = re.compile(r"^appmanifest_(\d+)\.acf$")
+_SIZE_ON_DISK_RE = re.compile(r'"SizeOnDisk"\s*"(\d+)"')
+_STORAGE_REQ_RE = re.compile(
+    r"(?:Storage|Hard\s+Drive|Hard\s+Disk(?:\s+Space)?|Disk\s+Space)\s*:?\s*(?:At\s+least\s+)?(\d+(?:[.,]\d+)?)\s*(TB|GB|MB)",
+    re.IGNORECASE,
+)
 
 
 class _GamesFeedLoginRequired(Exception):
@@ -40,6 +47,7 @@ class OwnedSteamGame(BaseModel):
     app_id: int
     title: str
     playtime_hours: float = 0.0
+    estimated_install_gb: int | None = None
     icon_url: str | None = None
 
 
@@ -184,6 +192,95 @@ def _fetch_public_profile_info(
         else (f"https://steamcommunity.com/profiles/{sid}" if sid else default_url)
     )
     return sid, persona, profile_url, (privacy == "public")
+
+
+def parse_storage_gb_from_requirements(
+    pc_requirements: Any,
+    linux_requirements: Any = None,
+) -> int | None:
+    """Extract required disk space in GB (rounded up) from Steam Store requirements."""
+    found_gb: list[int] = []
+    for req_block in (pc_requirements, linux_requirements):
+        if not isinstance(req_block, dict):
+            continue
+        raw = f"{req_block.get('minimum') or ''} {req_block.get('recommended') or ''}"
+        plain = re.sub(r"<[^>]+>", " ", raw)
+        for num_str, unit in _STORAGE_REQ_RE.findall(plain):
+            try:
+                val = float(num_str.replace(",", "."))
+            except ValueError:
+                continue
+            u = unit.upper()
+            if u == "TB":
+                gb = int(math.ceil(val * 1024.0))
+            elif u == "GB":
+                gb = int(math.ceil(val))
+            else:
+                gb = int(math.ceil(val / 1024.0))
+            if gb > 0:
+                found_gb.append(max(1, gb))
+    return max(found_gb) if found_gb else None
+
+
+def fetch_steam_storage_gb(
+    app_id: int,
+    *,
+    http_client: httpx.Client | None = None,
+) -> int | None:
+    """Fetch official storage requirement in GB for a Steam AppID from Steam Store appdetails."""
+    aid = int(app_id)
+    if aid <= 0:
+        return None
+    client = http_client or httpx.Client(
+        timeout=12.0,
+        headers={"User-Agent": "runpod-now/1.0 (+https://github.com/mertcanureten/runpod_now)"},
+    )
+    owns_client = http_client is None
+    try:
+        resp = client.get(
+            "https://store.steampowered.com/api/appdetails",
+            params={"appids": str(aid), "l": "english"},
+        )
+        if resp.status_code != 200:
+            return None
+        entry = (resp.json() or {}).get(str(aid)) or {}
+        if not entry.get("success"):
+            return None
+        data = entry.get("data") or {}
+        return parse_storage_gb_from_requirements(
+            data.get("pc_requirements"),
+            data.get("linux_requirements"),
+        )
+    except (httpx.HTTPError, ValueError):
+        return None
+    finally:
+        if owns_client:
+            client.close()
+
+
+def read_local_installed_sizes_gb(steam_dirs: list[Path] | None = None) -> dict[int, int]:
+    """Read exact `SizeOnDisk` in GB for locally installed Steam games from `appmanifest_*.acf`."""
+    roots = default_local_steam_dirs() if steam_dirs is None else steam_dirs
+    sizes: dict[int, int] = {}
+    for root in roots:
+        steamapps_dir = root / "steamapps"
+        try:
+            if not steamapps_dir.is_dir():
+                continue
+            for entry in steamapps_dir.iterdir():
+                m = _APPMANIFEST_RE.match(entry.name)
+                if not m:
+                    continue
+                aid = int(m.group(1))
+                text = entry.read_text(encoding="utf-8", errors="ignore")
+                sm = _SIZE_ON_DISK_RE.search(text)
+                if sm:
+                    raw_bytes = int(sm.group(1))
+                    if raw_bytes > 0:
+                        sizes[aid] = max(1, int(math.ceil(raw_bytes / (1024 ** 3))))
+        except OSError:
+            continue
+    return sizes
 
 
 def read_local_steam_apps(
@@ -497,6 +594,11 @@ def fetch_steam_owned_games(
             if local_entries:
                 resolved = _resolve_app_titles_via_store(client, local_entries)
                 if resolved:
+                    local_sizes = read_local_installed_sizes_gb(local_steam_dirs)
+                    if local_sizes:
+                        for game in resolved:
+                            if game.app_id in local_sizes:
+                                game.estimated_install_gb = local_sizes[game.app_id]
                     return SteamSyncResult(
                         steam_id=steam_id64,
                         persona_name=persona_name or steam_id64,

@@ -25,7 +25,8 @@ class LibraryGame(BaseModel):
     steam_app_id: int | None = None
     moonlight_app: str = "Steam"
     genre: str = "Steam Proton"
-    estimated_install_gb: int = 40
+    estimated_install_gb: int | None = None
+    size_checked: bool = False
     playtime_hours: float = 0.0
     source: str = "manual"
     pinned: bool = False
@@ -199,7 +200,11 @@ class GameLibraryStore:
                 {
                     **g.model_dump(mode="json"),
                     "cover_url": cover_url,
-                    "fits_ephemeral_disk": g.estimated_install_gb <= max(1, ephemeral_volume_gb - 8),
+                    "fits_ephemeral_disk": (
+                        True
+                        if g.estimated_install_gb is None
+                        else (g.estimated_install_gb <= max(1, ephemeral_volume_gb - 8))
+                    ),
                     "has_verified_save": matched_snap is not None,
                     "matched_snapshot_id": matched_snap.snapshot_id if matched_snap else None,
                     "matched_saved_at": matched_snap.created_at.isoformat() if matched_snap else None,
@@ -214,7 +219,7 @@ class GameLibraryStore:
         steam_app_id: int | None = None,
         moonlight_app: str = "Steam",
         genre: str = "Steam Proton",
-        estimated_install_gb: int = 40,
+        estimated_install_gb: int | None = None,
         pinned: bool = False,
         notes: str = "",
         game_id: str | None = None,
@@ -224,6 +229,7 @@ class GameLibraryStore:
             raise ValueError("Oyun adı boş olamaz.")
         doc = self.load()
         gid = (game_id or "").strip() or _slugify(clean_title)
+        norm_gb = max(1, int(estimated_install_gb)) if estimated_install_gb not in (None, "", 0) else None
 
         for idx, existing in enumerate(doc.games):
             if existing.game_id == gid:
@@ -233,7 +239,8 @@ class GameLibraryStore:
                         "steam_app_id": steam_app_id,
                         "moonlight_app": moonlight_app or "Steam",
                         "genre": genre or "Steam Proton",
-                        "estimated_install_gb": max(1, int(estimated_install_gb)),
+                        "estimated_install_gb": norm_gb,
+                        "size_checked": norm_gb is not None,
                         "pinned": bool(pinned),
                         "notes": notes,
                     }
@@ -248,7 +255,8 @@ class GameLibraryStore:
             steam_app_id=steam_app_id,
             moonlight_app=moonlight_app or "Steam",
             genre=genre or "Steam Proton",
-            estimated_install_gb=max(1, int(estimated_install_gb)),
+            estimated_install_gb=norm_gb,
+            size_checked=norm_gb is not None,
             pinned=bool(pinned),
             notes=notes,
             accent_seed=(len(doc.games) % 6) + 1,
@@ -287,16 +295,27 @@ class GameLibraryStore:
             if app_id <= 0 or not title:
                 continue
             hours = round(float(item.get("playtime_hours") or 0.0), 1)
+            raw_gb = item.get("estimated_install_gb")
+            known_gb = max(1, int(raw_gb)) if raw_gb not in (None, "", 0) else None
             genre = f"Steam · {hours:.1f} saat" if hours > 0 else "Steam Kütüphanesi"
             imported += 1
 
             existing_idx = by_appid.get(app_id)
             if existing_idx is not None:
                 existing = doc.games[existing_idx]
+                is_legacy_placeholder = (
+                    existing.source == "steam"
+                    and not existing.size_checked
+                    and existing.estimated_install_gb == 40
+                )
+                next_gb = known_gb if known_gb is not None else (None if is_legacy_placeholder else existing.estimated_install_gb)
+                next_checked = (known_gb is not None) or (existing.size_checked and not is_legacy_placeholder)
                 doc.games[existing_idx] = existing.model_copy(
                     update={
                         "title": title,
                         "playtime_hours": hours,
+                        "estimated_install_gb": next_gb,
+                        "size_checked": next_checked,
                         "genre": genre if existing.source == "steam" else existing.genre,
                         "source": "steam" if existing.source in ("manual", "steam") else existing.source,
                     }
@@ -308,7 +327,8 @@ class GameLibraryStore:
                     steam_app_id=app_id,
                     moonlight_app="Steam",
                     genre=genre,
-                    estimated_install_gb=40,
+                    estimated_install_gb=known_gb,
+                    size_checked=(known_gb is not None),
                     playtime_hours=hours,
                     source="steam",
                     pinned=(rank < 3),
@@ -320,6 +340,43 @@ class GameLibraryStore:
 
         self.save(doc)
         return imported
+
+    def pending_steam_size_app_ids(self) -> list[int]:
+        """Return Steam AppIDs needing real install size lookup (including legacy 40 GB placeholders)."""
+        doc = self.load()
+        candidates = [
+            g for g in doc.games
+            if g.source == "steam"
+            and g.steam_app_id is not None
+            and (
+                not g.size_checked
+                or (g.estimated_install_gb == 40 and not g.size_checked)
+            )
+        ]
+        candidates.sort(key=lambda g: (not g.pinned, -g.playtime_hours, g.title.lower()))
+        return [int(g.steam_app_id) for g in candidates if g.steam_app_id is not None]
+
+    def update_steam_sizes(self, sizes_by_appid: dict[int, int | None]) -> int:
+        """Persist real Steam storage sizes and mark those entries as checked."""
+        if not sizes_by_appid:
+            return 0
+        doc = self.load()
+        changed = 0
+        for idx, g in enumerate(doc.games):
+            if g.steam_app_id is None or g.steam_app_id not in sizes_by_appid:
+                continue
+            gb = sizes_by_appid[g.steam_app_id]
+            norm_gb = max(1, int(gb)) if gb is not None and int(gb) > 0 else None
+            doc.games[idx] = g.model_copy(
+                update={
+                    "estimated_install_gb": norm_gb,
+                    "size_checked": True,
+                }
+            )
+            changed += 1
+        if changed:
+            self.save(doc)
+        return changed
 
     def delete_game(self, game_id: str) -> bool:
         doc = self.load()
