@@ -114,6 +114,8 @@ def build_moonlight_command(
         return [str(executable), "pair", host]
 
     target_app = app_name or cfg.default_app
+    display_mode = (cfg.display_mode or "fullscreen").strip() or "fullscreen"
+    video_codec = (cfg.video_codec or "HEVC").strip() or "HEVC"
     return [
         str(executable),
         "stream",
@@ -125,6 +127,17 @@ def build_moonlight_command(
         str(cfg.fps),
         "--bitrate",
         str(cfg.bitrate_kbps),
+        "--display-mode",
+        display_mode,
+        "--video-codec",
+        video_codec,
+        "--video-decoder",
+        "hardware",
+        "--audio-config",
+        "stereo",
+        "--vsync",
+        "--frame-pacing",
+        "--keep-awake",
     ]
 
 

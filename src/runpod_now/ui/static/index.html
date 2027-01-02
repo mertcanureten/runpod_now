@@ -127,8 +127,10 @@
           <select id="globalStreamPreset" class="preset-select" title="Moonlight yayın kalitesi">
             <option value="1920x1080@60">1080p · 60 FPS</option>
             <option value="1920x1080@120">1080p · 120 FPS</option>
+            <option value="1920x1200@60">1920×1200 (16:10) · 60 FPS</option>
             <option value="2560x1440@60">1440p · 60 FPS</option>
             <option value="2560x1440@120">1440p · 120 FPS</option>
+            <option value="2560x1600@60">2560×1600 (MacBook Retina) · 60 FPS</option>
             <option value="3840x2160@60">4K · 60 FPS</option>
           </select>
         </div>
@@ -158,6 +160,10 @@
             <p class="title-sub" id="screenSubline">Son kaydınız otomatik yüklenir · Geçici NVMe disk modu ($0/ay sabit depolama)</p>
           </div>
           <div class="title-actions" id="headerActionsLibrary">
+            <button type="button" class="btn" id="btnOpenSteamDialog">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              <span id="btnOpenSteamLabel">Steam Bağla</span>
+            </button>
             <button type="button" class="btn" id="btnOpenAddGame">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
               <span>Oyun Ekle</span>
@@ -630,6 +636,24 @@
                   <div class="field">
                     <label for="cfgBitrate">Bitrate (Kbps)</label>
                     <input type="number" step="1000" min="5000" id="cfgBitrate" class="input num" />
+                    <span class="field-hint">Keskin görüntü için 40000+ Kbps önerilir.</span>
+                  </div>
+                  <div class="field">
+                    <label for="cfgDisplayMode">Görüntü Modu</label>
+                    <select id="cfgDisplayMode" class="input">
+                      <option value="fullscreen">Tam Ekran (Önerilen)</option>
+                      <option value="borderless">Çerçevesiz Tam Ekran</option>
+                      <option value="windowed">Pencere</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="cfgVideoCodec">Video Codec</label>
+                    <select id="cfgVideoCodec" class="input">
+                      <option value="HEVC">HEVC (H.265 · Önerilen)</option>
+                      <option value="AV1">AV1 (En Yeni GPU)</option>
+                      <option value="H.264">H.264 (Uyumlu)</option>
+                      <option value="auto">Otomatik</option>
+                    </select>
                   </div>
                 </div>
               </div>
@@ -687,6 +711,53 @@
       </main>
     </div>
   </div>
+
+  <!-- STEAM ACCOUNT CONNECT & AUTO-SYNC DIALOG -->
+  <dialog class="modal" id="steamDialog" aria-labelledby="dialogSteamTitle">
+    <div class="panel-head">
+      <h2 id="dialogSteamTitle">Steam Kütüphanesini Bağla</h2>
+      <button type="button" class="icon-btn" id="btnCloseSteamDialog" aria-label="Pencereyi kapat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <div id="steamConnectedBox" style="display:none; margin-bottom:14px; padding:12px; background:#141414; border:1px solid var(--border); border-radius:8px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+        <div>
+          <strong id="steamConnectedName" style="font-size:14px;">-</strong>
+          <div class="panel-meta num" id="steamConnectedMeta"></div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn btn-sm btn-primary" id="btnSteamResync">Oyunları Yenile</button>
+          <button type="button" class="btn btn-sm" id="btnSteamDisconnect">Bağlantıyı Kes</button>
+        </div>
+      </div>
+    </div>
+
+    <p style="font-size:13px; line-height:1.5; color:var(--muted); margin:0 0 14px;">
+      Steam hesabınızı bağladığınızda tüm oyunlarınız kapakları ve oynama süreleriyle otomatik eklenir. Bir oyuna tıkladığınızda bulut sunucuda otomatik kurulup başlatılır.
+    </p>
+
+    <button type="button" class="btn btn-primary" id="btnSteamOpenId" style="width:100%; justify-content:center; margin-bottom:14px;">
+      Steam ile Giriş Yap (OpenID)
+    </button>
+
+    <form id="steamSyncForm">
+      <div class="field">
+        <label for="steamIdentifierInput">veya Steam Profil URL / Kullanıcı Adı / SteamID64</label>
+        <input type="text" id="steamIdentifierInput" class="input" placeholder="https://steamcommunity.com/id/kullanici" autocomplete="off" />
+        <span class="field-hint">Oyun Detayları gizlilik ayarı "Herkese Açık" ise API anahtarı gerekmez.</span>
+      </div>
+      <div class="field">
+        <label for="steamApiKeyInput">Steam Web API Anahtarı (Opsiyonel)</label>
+        <input type="password" id="steamApiKeyInput" class="input" placeholder="İsteğe bağlı" autocomplete="off" />
+      </div>
+      <div style="margin-top:16px; display:flex; justify-content:flex-end; gap:8px;">
+        <button type="button" class="btn" id="btnCancelSteamDialog">Kapat</button>
+        <button type="submit" class="btn btn-primary" id="btnSteamSyncSubmit">Kütüphaneyi Getir</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- ADD / EDIT GAME DIALOG -->
   <dialog class="modal" id="gameDialog" aria-labelledby="dialogGameTitle">

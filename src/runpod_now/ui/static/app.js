@@ -765,10 +765,24 @@
     document.getElementById("navLibraryCount").textContent = String(items.length);
 
     const latestId = data.saves.latest_snapshot_id;
+    const steamInfo = data.steam || {};
+    const steamBtnLabel = document.getElementById("btnOpenSteamLabel");
+    if (steamBtnLabel) {
+      steamBtnLabel.textContent = steamInfo.connected
+        ? ("Steam Yenile (" + (steamInfo.game_count || 0) + ")")
+        : "Steam Bağla";
+    }
     if (state.route === "library") {
-      document.getElementById("screenSubline").textContent = latestId
-        ? ("Son kayıt otomatik yüklenecek (" + latestId + ") · Geçici NVMe disk ($0/ay sabit maliyet)")
-        : "Geçici NVMe disk modu ($0/ay sabit maliyet) · İlk oturum kapanışında kayıtlarınız yerel kasaya alınır";
+      if (steamInfo.connected) {
+        document.getElementById("screenSubline").textContent =
+          "Steam: " + (steamInfo.persona_name || steamInfo.steam_id) +
+          " · " + (steamInfo.game_count || 0) + " oyun" +
+          (latestId ? (" · Son kayıt: " + latestId) : "");
+      } else {
+        document.getElementById("screenSubline").textContent = latestId
+          ? ("Son kayıt otomatik yüklenecek (" + latestId + ") · Geçici NVMe disk ($0/ay sabit maliyet)")
+          : "Geçici NVMe disk modu ($0/ay sabit maliyet) · İlk oturum kapanışında kayıtlarınız yerel kasaya alınır";
+      }
     }
 
     // Live / Provisioning Banner inside Library
@@ -1536,6 +1550,10 @@
       document.getElementById("cfgHeight").value = cfg.moonlight.height;
       document.getElementById("cfgFps").value = cfg.moonlight.fps;
       document.getElementById("cfgBitrate").value = cfg.moonlight.bitrate_kbps;
+      const modeEl = document.getElementById("cfgDisplayMode");
+      if (modeEl) modeEl.value = cfg.moonlight.display_mode || "fullscreen";
+      const codecEl = document.getElementById("cfgVideoCodec");
+      if (codecEl) codecEl.value = cfg.moonlight.video_codec || "HEVC";
       document.getElementById("cfgIdleMin").value = cfg.safety.idle_timeout_minutes;
       document.getElementById("cfgMaxSessionMin").value = cfg.safety.max_session_minutes;
       document.getElementById("cfgCheckpointMin").value = cfg.safety.checkpoint_interval_minutes;
@@ -1570,7 +1588,9 @@
         width: Number(document.getElementById("cfgWidth").value),
         height: Number(document.getElementById("cfgHeight").value),
         fps: Number(document.getElementById("cfgFps").value),
-        bitrate_kbps: Number(document.getElementById("cfgBitrate").value)
+        bitrate_kbps: Number(document.getElementById("cfgBitrate").value),
+        display_mode: (document.getElementById("cfgDisplayMode") || {}).value || "fullscreen",
+        video_codec: (document.getElementById("cfgVideoCodec") || {}).value || "HEVC"
       },
       safety: {
         idle_timeout_minutes: Number(document.getElementById("cfgIdleMin").value),
@@ -1835,6 +1855,83 @@
     document.getElementById("btnQuickSteam").addEventListener("click", function () {
       playGameById("steam-big-picture");
     });
+
+    // Steam Account Connect & Auto-Sync Dialog
+    const steamDialog = document.getElementById("steamDialog");
+    function populateSteamDialog() {
+      const s = (state.overview && state.overview.steam) ? state.overview.steam : {};
+      const box = document.getElementById("steamConnectedBox");
+      if (s.connected) {
+        box.style.display = "block";
+        document.getElementById("steamConnectedName").textContent = s.persona_name || s.steam_id;
+        document.getElementById("steamConnectedMeta").textContent =
+          "SteamID: " + s.steam_id + " · " + (s.game_count || 0) + " oyun senkronlu";
+        document.getElementById("steamIdentifierInput").value = s.profile_url || s.steam_id || "";
+      } else {
+        box.style.display = "none";
+      }
+      document.getElementById("steamApiKeyInput").value = "";
+    }
+    const openSteamBtn = document.getElementById("btnOpenSteamDialog");
+    if (openSteamBtn && steamDialog) {
+      openSteamBtn.addEventListener("click", function () {
+        populateSteamDialog();
+        steamDialog.showModal();
+      });
+      document.getElementById("btnCloseSteamDialog").addEventListener("click", function () { steamDialog.close(); });
+      document.getElementById("btnCancelSteamDialog").addEventListener("click", function () { steamDialog.close(); });
+      document.getElementById("btnSteamOpenId").addEventListener("click", async function () {
+        const loginUrl = window.location.origin + "/api/steam/openid-start";
+        try {
+          await api("/api/system/open-url", "POST", { url: loginUrl });
+          showToast("Tarayıcıda Steam giriş sayfası açıldı. Onayladıktan sonra kütüphane otomatik güncellenir.");
+        } catch (err) {
+          showToast("Steam giriş açılamadı: " + err.message);
+        }
+      });
+      document.getElementById("btnSteamResync").addEventListener("click", async function () {
+        const btn = document.getElementById("btnSteamResync");
+        btn.disabled = true;
+        try {
+          const res = await api("/api/steam/sync", "POST", {});
+          showToast(res.persona_name + ": " + res.imported_count + " Steam oyunu güncellendi.");
+          await refreshOverview(false);
+          populateSteamDialog();
+        } catch (err) {
+          showToast("Steam yenileme hatası: " + err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      document.getElementById("btnSteamDisconnect").addEventListener("click", async function () {
+        try {
+          await api("/api/steam/disconnect", "POST", {});
+          showToast("Steam hesabı bağlantısı kesildi.");
+          await refreshOverview(false);
+          populateSteamDialog();
+        } catch (err) {
+          showToast("Hata: " + err.message);
+        }
+      });
+      document.getElementById("steamSyncForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        const btn = document.getElementById("btnSteamSyncSubmit");
+        btn.disabled = true;
+        try {
+          const res = await api("/api/steam/sync", "POST", {
+            identifier: document.getElementById("steamIdentifierInput").value.trim(),
+            api_key: document.getElementById("steamApiKeyInput").value.trim()
+          });
+          steamDialog.close();
+          showToast(res.persona_name + ": " + res.imported_count + " oyun kütüphaneye eklendi.");
+          refreshOverview(false);
+        } catch (err) {
+          showToast("Steam senkron hatası: " + err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
 
     // Add / Edit Game Dialog
     const dialog = document.getElementById("gameDialog");

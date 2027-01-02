@@ -194,6 +194,7 @@ class SessionManager:
         *,
         sunshine_user: str | None = None,
         sunshine_pass: str | None = None,
+        target_steam_app_id: int | None = None,
     ) -> dict[str, str]:
         env: dict[str, str] = {
             "STREAM_RESOLUTION": f"{self.config.moonlight.width}x{self.config.moonlight.height}",
@@ -201,6 +202,8 @@ class SessionManager:
             "MAX_SESSION_MINUTES": str(self.config.safety.max_session_minutes),
             "ENABLE_SELF_TERMINATE": "1" if self.config.safety.enable_remote_self_terminate else "0",
         }
+        if target_steam_app_id:
+            env["TARGET_STEAM_APP_ID"] = str(int(target_steam_app_id))
         if sunshine_user:
             env["SUNSHINE_USER"] = sunshine_user
         if sunshine_pass:
@@ -227,6 +230,7 @@ class SessionManager:
         cloud_type: CloudType | None = None,
         sunshine_user: str | None = None,
         sunshine_pass: str | None = None,
+        target_steam_app_id: int | None = None,
     ) -> PodInfo:
         """Try explicit datacenter or iterate through allowed EU datacenters if one has no stock."""
         if explicit_datacenter:
@@ -237,7 +241,11 @@ class SessionManager:
             candidates = [None]
 
         target_cloud = cloud_type or self.config.provider.cloud_type
-        env = self._build_env(sunshine_user=sunshine_user, sunshine_pass=sunshine_pass)
+        env = self._build_env(
+            sunshine_user=sunshine_user,
+            sunshine_pass=sunshine_pass,
+            target_steam_app_id=target_steam_app_id,
+        )
         last_exc: Exception | None = None
         for dc in candidates:
             label = dc or "auto"
@@ -659,6 +667,7 @@ class SessionManager:
         gpu_override: str | None = None,
         datacenter: str | None = None,
         auto_launch_moonlight: bool | None = None,
+        target_steam_app_id: int | None = None,
     ) -> UpResult:
         """Provision ephemeral GPU pod, hydrate saves, and optionally launch Moonlight."""
         with self._op_lock:
@@ -769,6 +778,7 @@ class SessionManager:
                         cloud_type=cand_cloud,
                         sunshine_user=sunshine_user,
                         sunshine_pass=sunshine_pass,
+                        target_steam_app_id=target_steam_app_id,
                     )
                 except Exception as exc:
                     last_err = exc
@@ -1024,6 +1034,32 @@ class SessionManager:
                 moonlight_launched=launched,
                 moonlight_message=msg,
             )
+
+    def launch_remote_steam_game(self, steam_app_id: int) -> tuple[bool, str]:
+        """Trigger automatic install/launch of a Steam AppID on the active cloud pod via SSH."""
+        app_id = int(steam_app_id)
+        if app_id <= 0:
+            return False, "Geçersiz Steam AppID."
+        session = self.reconcile_active_session()
+        if session is None or not session.active:
+            return False, "Aktif oyun oturumu bulunamadı."
+        transport = self.transport_factory(session.pod, self.config)
+        try:
+            cmd = (
+                f"printf '%s\\n' {app_id} > /tmp/runpod_now_target_appid && "
+                "chmod 644 /tmp/runpod_now_target_appid && "
+                "su - gamer -c "
+                f"{shlex.quote(f'DISPLAY=:99 XDG_RUNTIME_DIR=/tmp/runtime-gamer PULSE_SERVER=unix:/tmp/runtime-gamer/pulse/native nohup /usr/local/bin/launch-steam.sh steam://rungameid/{app_id} >/tmp/steam_launch.log 2>&1 &')}"
+            )
+            res = transport.run(cmd, timeout_sec=15)
+            if res.exit_code == 0:
+                self.log(f"Sunucuda Steam oyunu başlatılıyor (AppID={app_id})...")
+                return True, f"Steam oyunu başlatılıyor (AppID={app_id})"
+            return False, (res.stderr or res.stdout or f"exit={res.exit_code}").strip()
+        except Exception as exc:
+            return False, f"Steam oyunu tetiklenemedi: {exc}"
+        finally:
+            transport.close()
 
     def sync_checkpoint(self, note: str = "manual-checkpoint") -> SyncManifest:
         """Pull an incremental save snapshot from the currently running pod without closing the game."""

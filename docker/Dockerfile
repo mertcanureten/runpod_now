@@ -94,6 +94,12 @@ RUN wget -qO /tmp/steam.deb https://repo.steampowered.com/steam/archive/precise/
       lib32gcc-s1 && \
     printf '#!/bin/sh\nexit 0\n' > /usr/bin/steamdeps && \
     chmod +x /usr/bin/steamdeps && \
+    if [ -x /usr/bin/steam ] && [ ! -e /usr/bin/steam.real ]; then \
+      mv /usr/bin/steam /usr/bin/steam.real && \
+      printf '#!/usr/bin/env bash\nexport STEAM_FORCE_CLIENT=scout\nSTEAM_DIR="${HOME:-/home/gamer}/.local/share/Steam"\nmkdir -p "$STEAM_DIR" 2>/dev/null || true\ntouch "$STEAM_DIR/.steam-disable-steamrt64-client" 2>/dev/null || true\nfind "$STEAM_DIR" -name "steam-runtime-check-requirements" 2>/dev/null | while IFS= read -r t; do\n  if [ -L "$t" ] || ! grep -q "runpod_now bypass" "$t" 2>/dev/null; then\n    rm -f "$t" 2>/dev/null || true\n    printf "#!/bin/sh\\n# runpod_now bypass\\nexit 0\\n" > "$t" 2>/dev/null || true\n    chmod +x "$t" 2>/dev/null || true\n  fi\ndone\nexec /usr/bin/steam.real "$@"\n' > /usr/bin/steam && \
+      chmod +x /usr/bin/steam; \
+    fi && \
+    printf 'export STEAM_FORCE_CLIENT=scout\n' > /etc/profile.d/runpod_now_steam.sh && \
     rm -f /tmp/steam.deb && \
     rm -rf /var/lib/apt/lists/*
 

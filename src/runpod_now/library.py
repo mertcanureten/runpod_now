@@ -7,11 +7,14 @@ import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from runpod_now.config import default_data_dir
 from runpod_now.models import SyncManifest
+
+DEMO_GAME_IDS = {"cyberpunk-2077", "elden-ring", "baldurs-gate-3", "witcher-3"}
 
 
 class LibraryGame(BaseModel):
@@ -23,6 +26,8 @@ class LibraryGame(BaseModel):
     moonlight_app: str = "Steam"
     genre: str = "Steam Proton"
     estimated_install_gb: int = 40
+    playtime_hours: float = 0.0
+    source: str = "manual"
     pinned: bool = False
     notes: str = ""
     accent_seed: int = 1
@@ -41,6 +46,7 @@ DEFAULT_LIBRARY_GAMES: list[dict[str, object]] = [
         "moonlight_app": "Steam",
         "genre": "Tam Ekran Konsol Arayüzü",
         "estimated_install_gb": 2,
+        "source": "system",
         "pinned": True,
         "notes": "Kontrolcü uyumlu ana Steam kütüphanesi",
         "accent_seed": 1,
@@ -96,6 +102,7 @@ DEFAULT_LIBRARY_GAMES: list[dict[str, object]] = [
         "moonlight_app": "Desktop",
         "genre": "Sistem & Lutris Kurulumu",
         "estimated_install_gb": 1,
+        "source": "system",
         "pinned": False,
         "notes": "Steam dışı başlatıcılar ve dosya yönetimi",
         "accent_seed": 6,
@@ -172,6 +179,7 @@ class GameLibraryStore:
                 g.game_id != "steam-big-picture",
                 not g.pinned,
                 -(g.last_played_at.timestamp() if g.last_played_at else 0.0),
+                -g.playtime_hours,
                 g.title.lower(),
             ),
         )
@@ -183,7 +191,7 @@ class GameLibraryStore:
                 matched_snap = latest_any
 
             cover_url = (
-                f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{g.steam_app_id}/header.jpg"
+                f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{g.steam_app_id}/header.jpg"
                 if g.steam_app_id
                 else None
             )
@@ -248,6 +256,70 @@ class GameLibraryStore:
         doc.games.insert(0, created)
         self.save(doc)
         return created
+
+    def sync_steam_games(
+        self,
+        owned_games: list[dict[str, Any]],
+        *,
+        replace_demo_games: bool = True,
+    ) -> int:
+        """Import owned Steam games into the local library, keeping system and manual tiles."""
+        doc = self.load()
+        if replace_demo_games and owned_games:
+            doc.games = [
+                g for g in doc.games
+                if g.source == "system" or g.game_id not in DEMO_GAME_IDS
+            ]
+
+        by_appid: dict[int, int] = {
+            g.steam_app_id: idx
+            for idx, g in enumerate(doc.games)
+            if g.steam_app_id is not None
+        }
+        sorted_owned = sorted(
+            owned_games,
+            key=lambda item: (-float(item.get("playtime_hours") or 0.0), str(item.get("title") or "").lower()),
+        )
+        imported = 0
+        for rank, item in enumerate(sorted_owned):
+            app_id = int(item.get("app_id") or 0)
+            title = str(item.get("title") or "").strip()
+            if app_id <= 0 or not title:
+                continue
+            hours = round(float(item.get("playtime_hours") or 0.0), 1)
+            genre = f"Steam · {hours:.1f} saat" if hours > 0 else "Steam Kütüphanesi"
+            imported += 1
+
+            existing_idx = by_appid.get(app_id)
+            if existing_idx is not None:
+                existing = doc.games[existing_idx]
+                doc.games[existing_idx] = existing.model_copy(
+                    update={
+                        "title": title,
+                        "playtime_hours": hours,
+                        "genre": genre if existing.source == "steam" else existing.genre,
+                        "source": "steam" if existing.source in ("manual", "steam") else existing.source,
+                    }
+                )
+            else:
+                new_game = LibraryGame(
+                    game_id=f"steam-{app_id}",
+                    title=title,
+                    steam_app_id=app_id,
+                    moonlight_app="Steam",
+                    genre=genre,
+                    estimated_install_gb=40,
+                    playtime_hours=hours,
+                    source="steam",
+                    pinned=(rank < 3),
+                    notes="Tıklandığında bulut sunucuda otomatik kurulup başlatılır",
+                    accent_seed=(app_id % 6) + 1,
+                )
+                by_appid[app_id] = len(doc.games)
+                doc.games.append(new_game)
+
+        self.save(doc)
+        return imported
 
     def delete_game(self, game_id: str) -> bool:
         doc = self.load()

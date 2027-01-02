@@ -2290,3 +2290,189 @@ def test_session_up_refreshes_live_stock_after_initial_candidates_exhaust(tmp_pa
     assert offer_calls[0] == 2
     assert deployed == ["GPU-STALE", "GPU-FRESH"]
     assert res.session.pod.pod_id == "pod_fresh"
+
+
+def test_steamrt3_optout_target_appid_and_nvenc_quality_configs() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    launch_steam = (repo_root / "docker" / "launch-steam.sh").read_text(encoding="utf-8")
+    assert "STEAM_FORCE_CLIENT=scout" in launch_steam
+    assert ".steam-disable-steamrt64-client" in launch_steam
+    assert "TARGET_STEAM_APP_ID" in launch_steam
+    assert "steam://rungameid/" in launch_steam
+    assert 'rm -f "${target}"' in launch_steam
+
+    dockerfile = (repo_root / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    assert "/usr/bin/steam.real" in dockerfile
+    assert "STEAM_FORCE_CLIENT=scout" in dockerfile
+
+    sunshine_conf = (repo_root / "docker" / "sunshine" / "sunshine.conf").read_text(encoding="utf-8")
+    assert "nvenc_preset = 5" in sunshine_conf
+    assert "nvenc_twopass = full_res" in sunshine_conf
+    assert "nvenc_spatial_aq = enabled" in sunshine_conf
+    assert "qp = 20" in sunshine_conf
+
+
+def test_steam_identifier_openid_xml_and_web_api_sync() -> None:
+    from runpod_now.steam import (
+        build_steam_openid_url,
+        fetch_steam_owned_games,
+        parse_steam_identifier,
+        verify_steam_openid_callback,
+    )
+
+    assert parse_steam_identifier("76561198000000001") == ("steamid", "76561198000000001")
+    assert parse_steam_identifier("https://steamcommunity.com/profiles/76561198000000001/") == (
+        "steamid",
+        "76561198000000001",
+    )
+    assert parse_steam_identifier("https://steamcommunity.com/id/myvanity/games") == (
+        "vanity",
+        "myvanity",
+    )
+    assert parse_steam_identifier("myvanity") == ("vanity", "myvanity")
+
+    url = build_steam_openid_url("http://127.0.0.1:8765/api/steam/openid-callback", "http://127.0.0.1:8765")
+    assert "https://steamcommunity.com/openid/login?" in url
+    assert "openid.mode=checkid_setup" in url
+
+    openid_client = httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ns:http://specs.openid.net/auth/2.0\nis_valid:true\n"))
+    )
+    sid = verify_steam_openid_callback(
+        {"openid.claimed_id": "https://steamcommunity.com/openid/id/76561198000000001"},
+        http_client=openid_client,
+    )
+    assert sid == "76561198000000001"
+
+    xml_payload = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        "<gamesList><steamID64>76561198000000001</steamID64><steamID><![CDATA[Mertcan]]></steamID>"
+        "<games>"
+        "<game><appID>1145350</appID><name><![CDATA[Hades II]]></name><hoursOnRecord>12.5</hoursOnRecord></game>"
+        "<game><appID>413150</appID><name><![CDATA[Stardew Valley]]></name><hoursOnRecord>88.0</hoursOnRecord></game>"
+        "</games></gamesList>"
+    )
+    xml_client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text=xml_payload)))
+    res_xml = fetch_steam_owned_games("76561198000000001", http_client=xml_client)
+    assert res_xml.persona_name == "Mertcan"
+    assert [g.app_id for g in res_xml.games] == [413150, 1145350]
+    assert res_xml.source == "xml"
+
+    def api_handler(req: httpx.Request) -> httpx.Response:
+        if "GetOwnedGames" in str(req.url):
+            return httpx.Response(
+                200,
+                json={"response": {"games": [{"appid": 620, "name": "Portal 2", "playtime_forever": 300}]}},
+            )
+        if "GetPlayerSummaries" in str(req.url):
+            return httpx.Response(
+                200,
+                json={"response": {"players": [{"personaname": "MertcanAPI", "profileurl": "https://steamcommunity.com/id/m/"}]}},
+            )
+        return httpx.Response(404)
+
+    api_client = httpx.Client(transport=httpx.MockTransport(api_handler))
+    res_api = fetch_steam_owned_games("76561198000000001", api_key="KEY123", http_client=api_client)
+    assert res_api.persona_name == "MertcanAPI"
+    assert res_api.games[0].title == "Portal 2"
+    assert res_api.games[0].playtime_hours == 5.0
+    assert res_api.source == "web_api"
+
+    priv_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, text="<gamesList><error>This profile is private.</error></gamesList>")
+        )
+    )
+    with pytest.raises(ValueError, match="Oyun Detayları"):
+        fetch_steam_owned_games("76561198000000001", http_client=priv_client)
+
+
+def test_library_sync_steam_games_replaces_demo_and_preserves_system(tmp_path: Path) -> None:
+    from runpod_now.library import GameLibraryStore
+
+    store = GameLibraryStore(tmp_path / "library.json")
+    store.upsert_game(title="Custom Manual Game", steam_app_id=999, genre="Indie")
+    count = store.sync_steam_games(
+        [
+            {"app_id": 1145350, "title": "Hades II", "playtime_hours": 15.0},
+            {"app_id": 413150, "title": "Stardew Valley", "playtime_hours": 90.0},
+        ]
+    )
+    assert count == 2
+    ids = {g.game_id for g in store.load().games}
+    assert "steam-big-picture" in ids
+    assert "remote-desktop" in ids
+    assert "custom-manual-game" in ids
+    assert "steam-1145350" in ids
+    assert "steam-413150" in ids
+    assert "cyberpunk-2077" not in ids
+    assert "elden-ring" not in ids
+
+    enriched = store.list_enriched([], ephemeral_volume_gb=120)
+    assert enriched[0]["game_id"] == "steam-big-picture"
+    assert enriched[1]["game_id"] == "steam-413150"
+
+
+def test_steam_sync_disconnect_and_play_target_appid_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from runpod_now.library import GameLibraryStore
+    from runpod_now.steam import OwnedSteamGame, SteamSyncResult
+    from runpod_now.ui import server as ui_server
+
+    cfg_path = tmp_path / "config.yaml"
+    lib_store = GameLibraryStore(tmp_path / "library.json")
+    state_store = StateStore(tmp_path / "state.json")
+
+    def fake_fetch(identifier: str, *, api_key: str = ""):
+        return SteamSyncResult(
+            steam_id="76561198000000001",
+            persona_name="Mertcan",
+            profile_url="https://steamcommunity.com/profiles/76561198000000001",
+            games=[OwnedSteamGame(app_id=413150, title="Stardew Valley", playtime_hours=50.0)],
+            source="xml",
+        )
+
+    monkeypatch.setattr(ui_server, "fetch_steam_owned_games", fake_fetch)
+
+    captured: dict[str, object] = {}
+
+    class _CapManager:
+        def __init__(self) -> None:
+            pass
+
+        def up(self, **kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop-here")
+
+    ctrl = ui_server.DashboardController(
+        config_path=cfg_path,
+        state_store=state_store,
+        library_store=lib_store,
+        session_manager_factory=lambda _c, _l: _CapManager(),  # type: ignore[return-value]
+        enable_auto_checkpoint_loop=False,
+        enable_auto_bootstrap=False,
+    )
+
+    st, _, body = ui_server.dispatch_http_request(
+        ctrl, "POST", "/api/steam/sync", json.dumps({"identifier": "76561198000000001"}).encode("utf-8")
+    )
+    assert st == 200
+    data = json.loads(body.decode("utf-8"))
+    assert data["imported_count"] == 1
+    assert data["persona_name"] == "Mertcan"
+
+    st_play, _, _ = ui_server.dispatch_http_request(
+        ctrl, "POST", "/api/library/play", json.dumps({"game_id": "steam-413150"}).encode("utf-8")
+    )
+    assert st_play == 202
+    import time as _t
+    for _ in range(20):
+        if "target_steam_app_id" in captured:
+            break
+        _t.sleep(0.05)
+    assert captured.get("target_steam_app_id") == 413150
+
+    st_disc, _, _ = ui_server.dispatch_http_request(ctrl, "POST", "/api/steam/disconnect", b"{}")
+    assert st_disc == 200
+    assert ctrl.get_overview()["steam"]["connected"] is False

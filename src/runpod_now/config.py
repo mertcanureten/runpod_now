@@ -184,7 +184,20 @@ class MoonlightConfig(BaseModel):
     width: int = 1920
     height: int = 1080
     fps: int = 60
-    bitrate_kbps: int = 25000
+    bitrate_kbps: int = 40000
+    display_mode: str = "fullscreen"
+    video_codec: str = "HEVC"
+
+
+class SteamConfig(BaseModel):
+    steam_id: str = ""
+    persona_name: str = ""
+    profile_url: str = ""
+    api_key: str = ""
+    last_synced_at: str | None = None
+
+    def resolved_api_key(self) -> str:
+        return (self.api_key or os.environ.get("STEAM_WEB_API_KEY", "")).strip()
 
 
 class AppConfig(BaseModel):
@@ -194,6 +207,7 @@ class AppConfig(BaseModel):
     saves: SavesConfig = Field(default_factory=SavesConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
     moonlight: MoonlightConfig = Field(default_factory=MoonlightConfig)
+    steam: SteamConfig = Field(default_factory=SteamConfig)
 
 
 def find_config_file(explicit_path: Path | None = None) -> Path | None:

@@ -38,6 +38,11 @@ from runpod_now.providers.base import CloudGpuProvider
 from runpod_now.providers.runpod import RunPodProvider
 from runpod_now.session import SessionManager
 from runpod_now.state import StateStore
+from runpod_now.steam import (
+    build_steam_openid_url,
+    fetch_steam_owned_games,
+    verify_steam_openid_callback,
+)
 from runpod_now.sync.vault import SaveVault
 from runpod_now.tunnel import ensure_tunnel_for_pod, get_active_tunnel, stop_active_tunnel
 
@@ -341,6 +346,8 @@ class DashboardController:
         played = self.library_store.mark_played(game_id) if game_id else None
         app_target = (played.moonlight_app if played else None) or str(payload.get("moonlight_app") or "Steam")
         game_title = (played.title if played else None) or str(payload.get("title") or app_target)
+        raw_appid = played.steam_app_id if played else payload.get("steam_app_id")
+        target_steam_app_id = int(raw_appid) if raw_appid not in (None, "", 0) else None
 
         with self._lock:
             self._active_game_id = game_id or None
@@ -355,6 +362,12 @@ class DashboardController:
 
         active = self.state_store.get_active()
         if active is not None and active.active and active.pod.moonlight_endpoint():
+            if target_steam_app_id:
+                try:
+                    cfg = self.load_cfg()
+                    self._make_manager(cfg).launch_remote_steam_game(target_steam_app_id)
+                except Exception as exc:
+                    self.append_log(f"Steam oyunu otomatik tetiklenemedi: {exc}")
             ok, msg = self.trigger_moonlight(
                 pair_only=False,
                 app_name=app_target,
@@ -373,10 +386,80 @@ class DashboardController:
             auto_launch_moonlight=payload.get("auto_launch_moonlight", True),
             default_app=app_target,
             game_title=game_title,
+            target_steam_app_id=target_steam_app_id,
         )
         if not started:
             raise RuntimeError("Başka bir oturum işlemi devam ediyor.")
         return {"mode": "provision_and_stream", "started": True, "game_title": game_title}
+
+    def sync_steam_library(
+        self,
+        *,
+        identifier: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.load_cfg()
+        target_id = (identifier or "").strip() or cfg.steam.steam_id or cfg.steam.profile_url
+        if not target_id:
+            raise ValueError("Steam profil adresi, kullanıcı adı veya SteamID64 girin.")
+        effective_key = (api_key or "").strip() or cfg.steam.resolved_api_key()
+        result = fetch_steam_owned_games(target_id, api_key=effective_key)
+        imported = self.library_store.sync_steam_games(
+            [g.model_dump(mode="json") for g in result.games],
+            replace_demo_games=True,
+        )
+        cfg.steam.steam_id = result.steam_id
+        cfg.steam.persona_name = result.persona_name
+        cfg.steam.profile_url = result.profile_url
+        if (api_key or "").strip():
+            cfg.steam.api_key = api_key.strip()  # type: ignore[union-attr]
+        cfg.steam.last_synced_at = datetime.now(timezone.utc).isoformat()
+        target = save_config(cfg, self.resolved_config_target())
+        self.config_path = target
+        self.append_log(
+            f"Steam kütüphanesi senkronize edildi: {result.persona_name} ({imported} oyun)"
+        )
+        total_items = len(self.library_store.load().games)
+        return {
+            "ok": True,
+            "steam_id": result.steam_id,
+            "persona_name": result.persona_name,
+            "profile_url": result.profile_url,
+            "imported_count": imported,
+            "total_library": total_items,
+            "source": result.source,
+        }
+
+    def disconnect_steam(self) -> dict[str, Any]:
+        cfg = self.load_cfg()
+        cfg.steam.steam_id = ""
+        cfg.steam.persona_name = ""
+        cfg.steam.profile_url = ""
+        cfg.steam.api_key = ""
+        cfg.steam.last_synced_at = None
+        target = save_config(cfg, self.resolved_config_target())
+        self.config_path = target
+        self.append_log("Steam hesabı bağlantısı kesildi.")
+        return {"ok": True}
+
+    def complete_steam_openid(self, params: dict[str, str]) -> tuple[bool, str]:
+        steam_id = verify_steam_openid_callback(params)
+        cfg = self.load_cfg()
+        cfg.steam.steam_id = steam_id
+        cfg.steam.profile_url = f"https://steamcommunity.com/profiles/{steam_id}"
+        target = save_config(cfg, self.resolved_config_target())
+        self.config_path = target
+        try:
+            res = self.sync_steam_library(identifier=steam_id)
+            return True, (
+                f"Steam hesabınız bağlandı ({res['persona_name']}) ve "
+                f"{res['imported_count']} oyun kütüphanenize eklendi."
+            )
+        except Exception as exc:
+            self.append_log(f"Steam OpenID bağlandı ({steam_id}), oyun listesi alınamadı: {exc}")
+            return False, (
+                f"Steam hesabınız doğrulandı (ID: {steam_id}), ancak oyun listeniz alınamadı: {exc}"
+            )
 
     def refresh_account_balance(self, *, force: bool = False, sync: bool = False) -> dict[str, Any]:
         """Fetch live RunPod account balance & spend rate (cached for 30s unless forced)."""
@@ -565,10 +648,21 @@ class DashboardController:
                 "height": cfg.moonlight.height,
                 "fps": cfg.moonlight.fps,
                 "bitrate_kbps": cfg.moonlight.bitrate_kbps,
+                "display_mode": cfg.moonlight.display_mode,
+                "video_codec": cfg.moonlight.video_codec,
                 "ephemeral_volume_gb": cfg.storage.ephemeral_volume_gb,
                 "idle_timeout_minutes": cfg.safety.idle_timeout_minutes,
                 "max_session_minutes": cfg.safety.max_session_minutes,
                 "checkpoint_interval_minutes": cfg.safety.checkpoint_interval_minutes,
+            },
+            "steam": {
+                "connected": bool(cfg.steam.steam_id),
+                "steam_id": cfg.steam.steam_id,
+                "persona_name": cfg.steam.persona_name,
+                "profile_url": cfg.steam.profile_url,
+                "has_api_key": bool(cfg.steam.resolved_api_key()),
+                "last_synced_at": cfg.steam.last_synced_at,
+                "game_count": sum(1 for item in library_items if item.get("source") == "steam"),
             },
             "active_session": active_payload,
             "library": {
@@ -652,12 +746,15 @@ class DashboardController:
         raw = cfg.model_dump(mode="json")
         has_api = bool(cfg.provider.resolved_api_key())
         has_ts = bool(cfg.provider.resolved_tailscale_key())
+        has_steam_key = bool(cfg.steam.resolved_api_key())
         raw["provider"]["api_key"] = ""
         raw["provider"]["tailscale_auth_key"] = ""
+        raw["steam"]["api_key"] = ""
         raw["_meta"] = {
             "has_api_key": has_api,
             "api_key_preview": _mask_secret(cfg.provider.resolved_api_key()),
             "has_tailscale_key": has_ts,
+            "has_steam_api_key": has_steam_key,
             "config_path": str(self.resolved_config_target()),
         }
         return raw
@@ -666,10 +763,12 @@ class DashboardController:
         current = self.load_cfg()
         merged = current.model_dump(mode="json")
 
-        for section in ("provider", "storage", "ssh", "saves", "safety", "moonlight"):
+        for section in ("provider", "storage", "ssh", "saves", "safety", "moonlight", "steam"):
             if isinstance(payload.get(section), dict):
                 for k, v in payload[section].items():
                     if section == "provider" and k in ("api_key", "tailscale_auth_key") and v == "":
+                        continue
+                    if section == "steam" and k == "api_key" and v == "":
                         continue
                     merged[section][k] = v
 
@@ -695,6 +794,7 @@ class DashboardController:
         auto_launch_moonlight: bool | None = None,
         default_app: str | None = None,
         game_title: str | None = None,
+        target_steam_app_id: int | None = None,
     ) -> bool:
         if game_title:
             with self._lock:
@@ -727,6 +827,7 @@ class DashboardController:
                 gpu_override=gpu or None,
                 datacenter=datacenter or None,
                 auto_launch_moonlight=auto_launch_moonlight,
+                target_steam_app_id=target_steam_app_id,
             )
             self.append_log(
                 f"Oturum hazır! Pod={res.session.pod.pod_id}, Host={res.moonlight_host}, "
@@ -983,6 +1084,29 @@ def dispatch_http_request(
                 return json_resp(HTTPStatus.OK, controller.get_sanitized_config())
             if path == "/api/orphans":
                 return json_resp(HTTPStatus.OK, {"items": controller.list_orphans()})
+            if path == "/api/steam/openid-callback":
+                flat_params = {k: v[0] for k, v in qs.items() if v}
+                try:
+                    ok, msg = controller.complete_steam_openid(flat_params)
+                except Exception as exc:
+                    ok, msg = False, str(exc)
+                accent = "#c6f24e" if ok else "#f59e0b"
+                heading = "Steam Bağlantısı Tamamlandı" if ok else "Steam Doğrulama Uyarısı"
+                safe_msg = msg.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                html_doc = (
+                    "<!doctype html><html lang='tr'><head><meta charset='utf-8'/>"
+                    "<title>runpod_now · Steam</title>"
+                    "<style>body{margin:0;min-height:100vh;display:grid;place-items:center;"
+                    "background:#000;color:#fff;font-family:Inter,system-ui,sans-serif;}"
+                    ".card{max-width:440px;padding:28px;background:#111;border:1px solid #222;border-radius:12px;}"
+                    f"h1{{margin:0 0 10px;font-size:18px;color:{accent};}}"
+                    "p{margin:0 0 16px;font-size:14px;line-height:1.5;color:#bbb;}"
+                    "small{color:#666;}</style></head><body><div class='card'>"
+                    f"<h1>{heading}</h1><p>{safe_msg}</p>"
+                    "<small>Bu sekmeyi kapatıp runpod_now uygulamasına dönebilirsiniz.</small>"
+                    "</div><script>setTimeout(function(){try{window.close();}catch(e){}},2600);</script></body></html>"
+                )
+                return int(HTTPStatus.OK), "text/html; charset=utf-8", html_doc.encode("utf-8")
             return json_resp(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
 
         if method.upper() == "POST":
@@ -999,6 +1123,14 @@ def dispatch_http_request(
                 res = controller.play_library_game(payload)
                 code = HTTPStatus.ACCEPTED if res.get("mode") == "provision_and_stream" else HTTPStatus.OK
                 return json_resp(code, res)
+            if path == "/api/steam/sync":
+                res = controller.sync_steam_library(
+                    identifier=payload.get("identifier"),
+                    api_key=payload.get("api_key"),
+                )
+                return json_resp(HTTPStatus.OK, res)
+            if path == "/api/steam/disconnect":
+                return json_resp(HTTPStatus.OK, controller.disconnect_steam())
             if path == "/api/session/up":
                 started = controller.start_up_job(
                     gpu=payload.get("gpu"),
@@ -1123,6 +1255,17 @@ def create_http_server(
 
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_host():
+                return
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/steam/openid-start":
+                port_num = self.server.server_address[1]
+                realm = f"http://127.0.0.1:{port_num}"
+                return_to = f"{realm}/api/steam/openid-callback"
+                redirect_url = build_steam_openid_url(return_to=return_to, realm=realm)
+                self.send_response(int(HTTPStatus.FOUND))
+                self.send_header("Location", redirect_url)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
                 return
             status, ctype, body = dispatch_http_request(controller, "GET", self.path)
             self._respond(status, ctype, body)

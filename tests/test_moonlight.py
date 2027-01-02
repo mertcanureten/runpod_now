@@ -45,6 +45,17 @@ def test_build_moonlight_stream_and_pair_commands() -> None:
         "120",
         "--bitrate",
         "40000",
+        "--display-mode",
+        "fullscreen",
+        "--video-codec",
+        "HEVC",
+        "--video-decoder",
+        "hardware",
+        "--audio-config",
+        "stereo",
+        "--vsync",
+        "--frame-pacing",
+        "--keep-awake",
     ]
 
     pair_cmd = build_moonlight_command(exe, "203.0.113.10", cfg, pair_only=True)
