@@ -49,7 +49,7 @@ DEFAULT_LIBRARY_GAMES: list[dict[str, object]] = [
         "estimated_install_gb": 2,
         "source": "system",
         "pinned": True,
-        "notes": "Kontrolcü uyumlu ana Steam kütüphanesi",
+        "notes": "Tam ekran Steam kütüphanesi",
         "accent_seed": 1,
     },
     {

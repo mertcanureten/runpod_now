@@ -20,8 +20,10 @@ A cross-platform orchestrator that runs Steam/Proton games on **ephemeral RunPod
   - **GPU Market, Save Vault & Spend Analytics:** Per-session and cumulative spend SVG charts, SHA-256-verified rollback controls, and orphan pod auditing (active sessions are protected).
   - **Hardened Local Control Server:** Strictly bound to `127.0.0.1` with `Host` (DNS rebinding), `Origin` (CSRF), and `Content-Type: application/json` enforcement. RunPod API keys are sent via `Authorization: Bearer` headers and scrubbed from error messages.
   - **Keyboard & Accessibility:** Instant search via `/` or `Cmd/Ctrl+K`, accessible custom select menus, full keyboard navigation, and a high-contrast True-Black Flat design system ([DESIGN.md](DESIGN.md)).
+- **One-Click Install & Launch:** Pressing **Play** queues the game before Steam starts, installs it, selects the bundled Proton build and launches it. The app shows login, download speed, remaining time and launch state live.
+- **Low-Latency Stream Relay:** RunPod forwards TCP only. UDP is spread over 16 parallel TCP connections, so one lost packet delays about 6 % of a frame, which forward error correction rebuilds, instead of freezing the whole stream. Input and audio are sent twice on different connections.
 - **Optional Tailscale 1:1 UDP:** When `tailscale_auth_key` is configured, the container joins your Tailscale mesh network and streams directly over `100.x.y.z` with zero NAT port remapping.
-- **Cost Safety (Watchdog & Pre-Flight Checks):** Validates prerequisites before launching billed pods, automatically terminates half-booted pods on startup failures, and runs an in-container watchdog that backs up saves and self-terminates idle pods (default: 15 min).
+- **Cost Safety (Watchdog & Pre-Flight Checks):** Validates prerequisites before launching billed pods, automatically terminates half-booted pods on startup failures, and runs an in-container watchdog that backs up saves and self-terminates idle pods (default: 15 min; a running game download counts as activity). RunPod itself also deletes the pod 30 minutes after the maximum session time, even if the container has crashed.
 
 ---
 
@@ -60,10 +62,33 @@ Three workflows live under [`.github/workflows/`](.github/workflows):
 You never enter your Steam password into `runpod_now`. Once connected over Moonlight:
 
 1. Start a session with **Steam Big Picture** (or click **Play** on any game).
-2. On your very first session, click **Pair PIN** (or open Moonlight) and approve the 4-digit PIN in the **Sunshine Web UI** using the auto-generated credentials shown in the app (`gamer` / one-click copy password).
-3. Sign in directly inside Steam (scanning the QR code with the Steam Mobile app is fastest) and install/launch your game onto `/workspace`.
-   - *Tip:* For Windows-only games, enable **Steam Play for all other titles** under Steam **Settings → Compatibility** to run via Proton.
-4. Close sessions with **Save & Shut Down**. Steam login files (`loginusers.vdf`, `config.vdf`) and Sunshine pairing certificates are saved locally and restored automatically on future sessions.
+2. Moonlight pairs automatically and opens Steam's sign-in screen.
+3. Scan the QR code with the Steam Mobile app. The game you picked then downloads and starts by itself. Windows games run through the bundled Proton build; no Steam setting has to be changed.
+4. Close sessions with **Save & Shut Down**. Steam login files and Sunshine pairing certificates are saved locally and restored on future sessions. Treat the local vault like a password: it contains your Steam login token.
+
+---
+
+## Known Limits
+
+- **Gamepads do not work.** RunPod containers have no `/dev/uinput`, which Sunshine needs to create a virtual controller. Keyboard and mouse work.
+- **Games with kernel-level anti-cheat do not run** (for example Valorant, Fortnite, recent Call of Duty and Battlefield titles), because they reject Linux.
+- **SteamVR and HDR are not supported.**
+
+---
+
+## How Steam Runs on RunPod
+
+RunPod blocks user namespaces, which Steam's client, its web UI and Proton's container runtime all require. The image works around this in three places:
+
+| Component | Solution | Code |
+|---|---|---|
+| Steam client and `steamwebhelper` | A mirror of Valve's runtime whose entry points start programs directly | `src/runpod_now/agent/steam_env.py` |
+| Proton | A bundled GE-Proton build that does not request the container runtime | `docker/Dockerfile`, `docker/proton/` |
+| Native Linux games | Entry points of `SteamLinuxRuntime_*` are replaced after Steam downloads them | `patch_runtime_depots()` |
+
+`src/runpod_now/agent/game_agent.py` supervises Steam inside the pod. Its state is in `/tmp/runpod_now/game_status.json` and its logs are in `/tmp/runpod_now/`.
+
+Every image is smoke-tested under the same restrictions (`docker/smoke-test.sh`) before `latest` is updated.
 
 ---
 

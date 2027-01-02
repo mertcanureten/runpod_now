@@ -34,7 +34,7 @@ storage:
   # Seçilen strateji: Geçici (Ephemeral) Disk — aylık sabit depolama maliyeti $0
   mode: "ephemeral"
   container_disk_gb: 25
-  ephemeral_volume_gb: 120 # /workspace altında oyun indirmeleri için geçici NVMe disk
+  ephemeral_volume_gb: 120 # Oyun indirmeleri için geçici disk; hızlı konteyner diskine eklenir
   network_volume_id: null  # İleride kalıcı disk isterseniz ID girebilirsiniz
 
 ssh:
@@ -77,3 +77,5 @@ moonlight:
   height: 1080
   fps: 60
   bitrate_kbps: 25000
+  # true: daha düzgün görüntü, en fazla bir kare (~16 ms) ek gecikme
+  frame_pacing: false
