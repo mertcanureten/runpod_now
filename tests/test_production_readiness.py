@@ -1971,6 +1971,13 @@ def test_dockerfile_and_entrypoint_crash_loop_hardening() -> None:
     assert "set -e\n" not in entrypoint
     assert "runpod_now_boot.log" in entrypoint
     assert "pgrep -x sshd" in entrypoint
+    assert "steam-libs-amd64" in dockerfile
+    assert "steam-libs-i386" in dockerfile
+    assert "xdg-desktop-portal" in dockerfile
+    assert "/usr/bin/steamdeps" in dockerfile
+    assert "chown -R gamer:gamer /home/gamer/.local" in entrypoint
+    assert "chown -R gamer:gamer /workspace/steam /workspace/saves_staging" in entrypoint
+    assert "chmod -R a+rwX /workspace/steam /workspace/saves_staging" in entrypoint
 
 
 def test_ssh_abort_check_detects_crash_loops_and_termination(

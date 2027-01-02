@@ -80,7 +80,11 @@ if [[ ! -L /home/gamer/.local/share/Steam/steamapps ]]; then
     rm -rf /home/gamer/.local/share/Steam/steamapps || true
     ln -s /workspace/steam/steamapps /home/gamer/.local/share/Steam/steamapps || echo "[runpod_now][WARN] symlink steamapps failed"
 fi
-chown -R gamer:gamer /workspace/steam /workspace/saves_staging /home/gamer/.local || echo "[runpod_now][WARN] chown workspace/local failed"
+chown -R gamer:gamer /home/gamer/.local || echo "[runpod_now][WARN] chown /home/gamer/.local failed"
+chown -R gamer:gamer /workspace/steam /workspace/saves_staging || echo "[runpod_now][WARN] chown /workspace failed"
+if ! su - gamer -c "test -w /workspace/steam" >/dev/null 2>&1; then
+    chmod -R a+rwX /workspace/steam /workspace/saves_staging || echo "[runpod_now][WARN] chmod /workspace failed"
+fi
 
 # 6. Start headless virtual X display & window manager for game capture
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}" || true

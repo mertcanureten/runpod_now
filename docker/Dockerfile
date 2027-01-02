@@ -79,10 +79,20 @@ RUN dpkg --add-architecture i386 && \
 RUN curl -fsSL https://tailscale.com/install.sh | sh && \
     rm -rf /var/lib/apt/lists/*
 
-# Install Steam (official .deb)
+# Install Steam (official .deb) and its Valve runtime dependencies, then neutralize interactive steamdeps
 RUN wget -qO /tmp/steam.deb https://repo.steampowered.com/steam/archive/precise/steam_latest.deb && \
     apt-get update && \
     (apt-get install -y --no-install-recommends /tmp/steam.deb || apt-get install -y -f --no-install-recommends) && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      steam-libs-amd64 \
+      steam-libs-i386 \
+      xdg-desktop-portal \
+      xdg-desktop-portal-gtk \
+      fonts-liberation \
+      lib32gcc-s1 && \
+    printf '#!/bin/sh\nexit 0\n' > /usr/bin/steamdeps && \
+    chmod +x /usr/bin/steamdeps && \
     rm -f /tmp/steam.deb && \
     rm -rf /var/lib/apt/lists/*
 
