@@ -2384,7 +2384,73 @@ def test_steam_identifier_openid_xml_and_web_api_sync() -> None:
         )
     )
     with pytest.raises(ValueError, match="Oyun Detayları"):
-        fetch_steam_owned_games("76561198000000001", http_client=priv_client)
+        fetch_steam_owned_games("76561198000000001", http_client=priv_client, local_steam_dirs=[])
+
+
+def test_steam_sync_falls_back_to_local_steam_vdf_and_store_browse(tmp_path: Path) -> None:
+    from runpod_now.steam import fetch_steam_owned_games
+
+    cfg_dir = tmp_path / "userdata" / "430346688" / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "localconfig.vdf").write_text(
+        '"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" {\n'
+        '  "730" { "Playtime" "1200" "LastPlayed" "1700000000" }\n'
+        '  "227300" { "Playtime" "3000" "LastPlayed" "1700000000" }\n'
+        '} } } } }\n',
+        encoding="utf-8",
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "/profiles/76561198390612416/?xml=1" in url:
+            return httpx.Response(
+                200,
+                text=(
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    "<profile><steamID64>76561198390612416</steamID64>"
+                    "<steamID><![CDATA[mertcanureten]]></steamID>"
+                    "<customURL><![CDATA[mertcanureten]]></customURL>"
+                    "<privacyState>public</privacyState></profile>"
+                ),
+            )
+        if "/games?tab=all&xml=1" in url:
+            return httpx.Response(
+                200,
+                text="<html><title>Steam Community :: Sign In</title></html>",
+            )
+        if "IStoreBrowseService/GetItems/v1/" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "response": {
+                        "store_items": [
+                            {"appid": 730, "type": 0, "success": 1, "name": "Counter-Strike 2"},
+                            {"appid": 227300, "type": 0, "success": 1, "name": "Euro Truck Simulator 2"},
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    res = fetch_steam_owned_games(
+        "76561198390612416",
+        http_client=client,
+        local_steam_dirs=[tmp_path],
+    )
+    assert res.source == "local_steam"
+    assert res.persona_name == "mertcanureten"
+    assert [g.title for g in res.games] == ["Euro Truck Simulator 2", "Counter-Strike 2"]
+    assert res.games[0].playtime_hours == 50.0
+    assert res.games[1].playtime_hours == 20.0
+
+    # Without local Steam, Valve login gate raises a helpful Web API key message
+    with pytest.raises(ValueError, match="steamcommunity.com/dev/apikey"):
+        fetch_steam_owned_games(
+            "76561198390612416",
+            http_client=client,
+            local_steam_dirs=[],
+        )
 
 
 def test_library_sync_steam_games_replaces_demo_and_preserves_system(tmp_path: Path) -> None:

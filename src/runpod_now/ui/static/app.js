@@ -1889,6 +1889,16 @@
           showToast("Steam giriş açılamadı: " + err.message);
         }
       });
+      const getSteamKeyBtn = document.getElementById("btnGetSteamApiKey");
+      if (getSteamKeyBtn) {
+        getSteamKeyBtn.addEventListener("click", async function () {
+          try {
+            await api("/api/system/open-url", "POST", { url: "https://steamcommunity.com/dev/apikey" });
+          } catch (err) {
+            showToast("Tarayıcı açılamadı: " + err.message);
+          }
+        });
+      }
       document.getElementById("btnSteamResync").addEventListener("click", async function () {
         const btn = document.getElementById("btnSteamResync");
         btn.disabled = true;

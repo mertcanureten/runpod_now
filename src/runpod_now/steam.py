@@ -2,14 +2,20 @@
 
 Supports:
 1. Official Steam OpenID 2.0 browser sign-in (returns verified 17-digit SteamID64).
-2. Zero-API-key sync via Steam's official public XML games feed (`/games?tab=all&xml=1`).
-3. Optional Steam Web API key sync (`IPlayerService/GetOwnedGames/v1` + `GetPlayerSummaries/v2`).
+2. Optional Steam Web API key sync (`IPlayerService/GetOwnedGames/v1` + `GetPlayerSummaries/v2`).
+3. Zero-API-key sync via Steam public XML games feed (`/games?tab=all&xml=1`).
+4. Zero-API-key fallback via local Steam client (`userdata/<account_id>/config/localconfig.vdf`
+   + `steamapps/appmanifest_*.acf`) resolved in batch via Valve's unauthenticated
+   `IStoreBrowseService/GetItems/v1/` API (works even when Valve redirects `/games` to login).
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -17,8 +23,17 @@ from pydantic import BaseModel, Field
 
 STEAM_OPENID_ENDPOINT = "https://steamcommunity.com/openid/login"
 STEAM_API_BASE = "https://api.steampowered.com"
+STEAMID64_BASE = 76561197960265728
 _STEAM_ID64_RE = re.compile(r"^\d{17}$")
 _CLAIMED_ID_RE = re.compile(r"^https?://steamcommunity\.com/openid/id/(\d{17})/?$")
+_APP_BLOCK_RE = re.compile(r'"(\d{2,8})"\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}')
+_PLAYTIME_RE = re.compile(r'"Playtime"\s*"(\d+)"')
+_LAST_PLAYED_RE = re.compile(r'"LastPlayed"\s*"(\d+)"')
+_APPMANIFEST_RE = re.compile(r"^appmanifest_(\d+)\.acf$")
+
+
+class _GamesFeedLoginRequired(Exception):
+    """Raised when Valve redirects unauthenticated `/games` requests to `/login/`."""
 
 
 class OwnedSteamGame(BaseModel):
@@ -34,6 +49,20 @@ class SteamSyncResult(BaseModel):
     profile_url: str
     games: list[OwnedSteamGame] = Field(default_factory=list)
     source: str = "xml"
+
+
+def default_local_steam_dirs() -> list[Path]:
+    """Return standard Steam installation directories across macOS, Windows, and Linux."""
+    home = Path.home()
+    candidates: list[Path] = [
+        home / "Library" / "Application Support" / "Steam",
+        home / ".local" / "share" / "Steam",
+        home / ".steam" / "steam",
+    ]
+    prog_x86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+    prog = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    candidates.extend([Path(prog_x86) / "Steam", Path(prog) / "Steam"])
+    return candidates
 
 
 def parse_steam_identifier(raw: str) -> tuple[str, str]:
@@ -115,6 +144,176 @@ def _private_profile_error() -> ValueError:
         "Steam oyun listeniz gizli görünüyor. Steam'de Profil -> Profili Düzenle -> Gizlilik Ayarları -> "
         "'Oyun Detayları' ayarını 'Herkese Açık' yapıp tekrar deneyin veya isteğe bağlı bir Steam Web API Anahtarı girin."
     )
+
+
+def _login_required_error() -> ValueError:
+    return ValueError(
+        "Valve, giriş yapılmamış Steam oyun listesi sayfasını kısıtladığı için yerel Steam kurulumu bulunamadığında "
+        "ücretsiz bir Steam Web API Anahtarı gerekir. steamcommunity.com/dev/apikey adresinden 10 saniyede alıp "
+        "aşağıya yapıştırabilirsiniz."
+    )
+
+
+def _fetch_public_profile_info(
+    client: httpx.Client,
+    kind: str,
+    ident: str,
+) -> tuple[str, str, str, bool]:
+    """Fetch public profile XML (`/?xml=1`) returning `(steam_id64, persona_name, profile_url, is_public)`."""
+    segment = f"profiles/{ident}" if kind == "steamid" else f"id/{ident}"
+    default_id = ident if kind == "steamid" else ""
+    default_url = f"https://steamcommunity.com/{segment}"
+    try:
+        resp = client.get(f"{default_url}/?xml=1", follow_redirects=True)
+        if resp.status_code != 200:
+            return default_id, default_id or ident, default_url, False
+        text = resp.text or ""
+        if "<profile" not in text:
+            return default_id, default_id or ident, default_url, False
+        root = ET.fromstring(text)
+    except (httpx.HTTPError, ET.ParseError):
+        return default_id, default_id or ident, default_url, False
+
+    sid = (root.findtext("steamID64") or "").strip() or default_id
+    persona = (root.findtext("steamID") or "").strip() or sid or ident
+    custom_url = (root.findtext("customURL") or "").strip()
+    privacy = (root.findtext("privacyState") or "").strip().lower()
+    profile_url = (
+        f"https://steamcommunity.com/id/{custom_url}"
+        if custom_url
+        else (f"https://steamcommunity.com/profiles/{sid}" if sid else default_url)
+    )
+    return sid, persona, profile_url, (privacy == "public")
+
+
+def read_local_steam_apps(
+    steam_id64: str,
+    *,
+    steam_dirs: list[Path] | None = None,
+) -> list[tuple[int, float]]:
+    """Read `(app_id, playtime_hours)` pairs from the local Steam client's `localconfig.vdf` & manifests."""
+    roots = default_local_steam_dirs() if steam_dirs is None else steam_dirs
+    target_account_id = ""
+    if _STEAM_ID64_RE.match((steam_id64 or "").strip()):
+        target_account_id = str(int(steam_id64.strip()) - STEAMID64_BASE)
+
+    playtimes: dict[int, float] = {}
+
+    for root in roots:
+        try:
+            if not root.exists():
+                continue
+        except OSError:
+            continue
+
+        # 1. Parse localconfig.vdf for matching Steam account (or single local account)
+        userdata_dir = root / "userdata"
+        lc_candidates: list[Path] = []
+        try:
+            if userdata_dir.is_dir():
+                if target_account_id and (userdata_dir / target_account_id / "config" / "localconfig.vdf").is_file():
+                    lc_candidates.append(userdata_dir / target_account_id / "config" / "localconfig.vdf")
+                else:
+                    numeric_dirs = [p for p in userdata_dir.iterdir() if p.is_dir() and p.name.isdigit()]
+                    if len(numeric_dirs) == 1:
+                        lc = numeric_dirs[0] / "config" / "localconfig.vdf"
+                        if lc.is_file():
+                            lc_candidates.append(lc)
+        except OSError:
+            pass
+
+        for lc_path in lc_candidates:
+            try:
+                raw = lc_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            apps_pos = raw.find('"apps"')
+            chunk = raw[apps_pos:] if apps_pos != -1 else raw
+            for raw_aid, body in _APP_BLOCK_RE.findall(chunk):
+                aid = int(raw_aid)
+                if aid <= 0:
+                    continue
+                pt_m = _PLAYTIME_RE.search(body)
+                lp_m = _LAST_PLAYED_RE.search(body)
+                if not pt_m and not lp_m:
+                    continue
+                hours = round(int(pt_m.group(1)) / 60.0, 1) if pt_m else 0.0
+                if aid not in playtimes or hours > playtimes[aid]:
+                    playtimes[aid] = hours
+
+        # 2. Merge any locally installed appmanifest_*.acf files
+        steamapps_dir = root / "steamapps"
+        try:
+            if steamapps_dir.is_dir():
+                for entry in steamapps_dir.iterdir():
+                    m = _APPMANIFEST_RE.match(entry.name)
+                    if m:
+                        aid = int(m.group(1))
+                        if aid > 0 and aid not in playtimes:
+                            playtimes[aid] = 0.0
+        except OSError:
+            pass
+
+    items = sorted(playtimes.items(), key=lambda kv: (-kv[1], kv[0]))
+    return items
+
+
+def _resolve_app_titles_via_store(
+    client: httpx.Client,
+    app_entries: list[tuple[int, float]],
+) -> list[OwnedSteamGame]:
+    """Resolve AppIDs into real game titles via Valve's unauthenticated `IStoreBrowseService/GetItems/v1/`."""
+    if not app_entries:
+        return []
+    hours_by_id = dict(app_entries)
+    resolved: list[OwnedSteamGame] = []
+    seen: set[int] = set()
+    chunk_size = 40
+
+    for offset in range(0, len(app_entries), chunk_size):
+        chunk = app_entries[offset : offset + chunk_size]
+        req_json = json.dumps(
+            {
+                "ids": [{"appid": aid} for aid, _ in chunk],
+                "context": {"language": "english", "country_code": "US"},
+            }
+        )
+        try:
+            resp = client.get(
+                f"{STEAM_API_BASE}/IStoreBrowseService/GetItems/v1/",
+                params={"input_json": req_json},
+            )
+            if resp.status_code != 200:
+                continue
+            items = ((resp.json() or {}).get("response") or {}).get("store_items") or []
+        except (httpx.HTTPError, ValueError):
+            continue
+
+        for item in items:
+            if not isinstance(item, dict) or item.get("success") != 1:
+                continue
+            raw_type = item.get("type")
+            # type == 0 is a game (skip tools/videos/DLCs/hardware)
+            if raw_type not in (0, None):
+                continue
+            app_id = int(item.get("appid") or item.get("id") or 0)
+            name = str(item.get("name") or "").strip()
+            if app_id <= 0 or not name or app_id in seen:
+                continue
+            seen.add(app_id)
+            resolved.append(
+                OwnedSteamGame(
+                    app_id=app_id,
+                    title=name,
+                    playtime_hours=hours_by_id.get(app_id, 0.0),
+                    icon_url=(
+                        f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg"
+                    ),
+                )
+            )
+
+    resolved.sort(key=lambda g: (-g.playtime_hours, g.title.lower()))
+    return resolved
 
 
 def _fetch_via_web_api(
@@ -201,8 +400,13 @@ def _fetch_via_xml_feed(
     url = f"https://steamcommunity.com/{segment}/games?tab=all&xml=1"
     resp = client.get(url, follow_redirects=True)
     resp.raise_for_status()
+    if "/login" in str(resp.url).lower():
+        raise _GamesFeedLoginRequired()
     text = resp.text or ""
     if not text.lstrip().startswith("<?xml") and "<gamesList" not in text:
+        low_text = text.lower()
+        if "sign in" in low_text or "steamcommunity.com/login" in low_text:
+            raise _GamesFeedLoginRequired()
         raise _private_profile_error()
 
     try:
@@ -268,8 +472,9 @@ def fetch_steam_owned_games(
     *,
     api_key: str = "",
     http_client: httpx.Client | None = None,
+    local_steam_dirs: list[Path] | None = None,
 ) -> SteamSyncResult:
-    """Fetch owned Steam games via Web API (when `api_key` is set) or public XML games feed."""
+    """Fetch owned Steam games via Web API, public XML feed, or local Steam client + Store Browse API."""
     kind, ident = parse_steam_identifier(identifier)
     client = http_client or httpx.Client(
         timeout=20.0,
@@ -280,7 +485,27 @@ def fetch_steam_owned_games(
         clean_key = (api_key or "").strip()
         if clean_key:
             return _fetch_via_web_api(client, kind, ident, clean_key)
-        return _fetch_via_xml_feed(client, kind, ident)
+
+        steam_id64, persona_name, profile_url, _is_public = _fetch_public_profile_info(client, kind, ident)
+        try:
+            return _fetch_via_xml_feed(client, kind, ident)
+        except _GamesFeedLoginRequired:
+            pass
+
+        if steam_id64:
+            local_entries = read_local_steam_apps(steam_id64, steam_dirs=local_steam_dirs)
+            if local_entries:
+                resolved = _resolve_app_titles_via_store(client, local_entries)
+                if resolved:
+                    return SteamSyncResult(
+                        steam_id=steam_id64,
+                        persona_name=persona_name or steam_id64,
+                        profile_url=profile_url or f"https://steamcommunity.com/profiles/{steam_id64}",
+                        games=resolved,
+                        source="local_steam",
+                    )
+
+        raise _login_required_error()
     except ValueError:
         raise
     except httpx.HTTPError as exc:

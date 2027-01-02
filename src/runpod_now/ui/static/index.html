@@ -746,11 +746,14 @@
       <div class="field">
         <label for="steamIdentifierInput">veya Steam Profil URL / Kullanıcı Adı / SteamID64</label>
         <input type="text" id="steamIdentifierInput" class="input" placeholder="https://steamcommunity.com/id/kullanici" autocomplete="off" />
-        <span class="field-hint">Oyun Detayları gizlilik ayarı "Herkese Açık" ise API anahtarı gerekmez.</span>
+        <span class="field-hint">Yerel Steam istemcinizden otomatik okunur; Steam kurulu değilse ücretsiz Web API Anahtarı girebilirsiniz.</span>
       </div>
       <div class="field">
-        <label for="steamApiKeyInput">Steam Web API Anahtarı (Opsiyonel)</label>
-        <input type="password" id="steamApiKeyInput" class="input" placeholder="İsteğe bağlı" autocomplete="off" />
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <label for="steamApiKeyInput" style="margin-bottom:0;">Steam Web API Anahtarı (Opsiyonel)</label>
+          <button type="button" class="btn btn-sm" id="btnGetSteamApiKey">Ücretsiz API Anahtarı Al</button>
+        </div>
+        <input type="password" id="steamApiKeyInput" class="input" placeholder="İsteğe bağlı" autocomplete="off" style="margin-top:6px;" />
       </div>
       <div style="margin-top:16px; display:flex; justify-content:flex-end; gap:8px;">
         <button type="button" class="btn" id="btnCancelSteamDialog">Kapat</button>
