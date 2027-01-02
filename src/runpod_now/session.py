@@ -406,7 +406,7 @@ class SessionManager:
         if self.config.saves.sync_steam_config:
             cmd_parts.append("--sync-steam-config")
 
-        quoted_cmd = "PYTHONPATH=/opt/runpod_now " + " ".join(shlex.quote(p) for p in cmd_parts)
+        quoted_cmd = "PYTHONPATH=/opt/runpod_now " + " ".join(shlex.quote(p) for p in cmd_parts) + " </dev/null"
         res = transport.run(quoted_cmd, timeout_sec=180)
         if res.exit_code != 0:
             raise RuntimeError(f"Remote save hydration failed (exit={res.exit_code}): {res.stderr or res.stdout}")
@@ -581,12 +581,15 @@ class SessionManager:
             cmd_parts.extend(["--extra-path", extra])
 
         self.log("Uzaktan save yedeği alınıyor (Ludusavi + Steam Cloud kontrolü)...")
-        quoted_cmd = "PYTHONPATH=/opt/runpod_now " + " ".join(shlex.quote(p) for p in cmd_parts)
-        res = transport.run(quoted_cmd, timeout_sec=300)
+        quoted_cmd = "PYTHONPATH=/opt/runpod_now " + " ".join(shlex.quote(p) for p in cmd_parts) + " </dev/null"
+        res = transport.run(quoted_cmd, timeout_sec=180)
         if res.exit_code != 0:
             raise RuntimeError(f"Remote save backup failed (exit={res.exit_code}): {res.stderr or res.stdout}")
 
         payload = json.loads(res.stdout.strip().splitlines()[-1])
+        for warning in payload.get("warnings") or []:
+            if str(warning).strip():
+                self.log(f"Save uyarısı: {warning}")
         remote_sha = str(payload["sha256"])
         file_count = int(payload.get("file_count", 0))
         steam_synced = bool(payload.get("steam_cloud_synced", False))

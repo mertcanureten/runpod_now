@@ -204,6 +204,8 @@ def is_steam_running(run_cmd: Callable[..., subprocess.CompletedProcess[str]] = 
             capture_output=True,
             text=True,
             check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
         )
         if res.returncode == 0 and bool(res.stdout.strip()):
             return True
@@ -212,9 +214,11 @@ def is_steam_running(run_cmd: Callable[..., subprocess.CompletedProcess[str]] = 
             capture_output=True,
             text=True,
             check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
         )
         return res2.returncode == 0 and bool(res2.stdout.strip())
-    except FileNotFoundError:
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
 
 
@@ -233,7 +237,7 @@ def graceful_shutdown_steam(
 
     cmd = _wrap_as_user(["steam", "-shutdown"], steam_user)
     try:
-        run_cmd(cmd, capture_output=True, text=True, check=False, timeout=15)
+        run_cmd(cmd, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=15)
     except Exception:
         pass
 
@@ -250,6 +254,7 @@ def run_ludusavi_backup(
     target_dir: Path,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     steam_user: str | None = "gamer",
+    timeout_sec: int = 60,
 ) -> tuple[list[str], list[str]]:
     """Run Ludusavi backup into target_dir as gamer user. Returns (games_backed_up, warnings)."""
     warnings: list[str] = []
@@ -262,12 +267,18 @@ def run_ludusavi_backup(
         return games, warnings
 
     cmd = _wrap_as_user(["ludusavi", "backup", "--force", "--api", "--path", str(target_dir)], steam_user)
-    res = run_cmd(
-        cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        res = run_cmd(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        warnings.append(f"ludusavi backup timed out after {timeout_sec}s; skipping Ludusavi")
+        return games, warnings
     if res.returncode != 0:
         warnings.append(f"ludusavi backup exited with {res.returncode}: {res.stderr.strip()}")
     if res.stdout.strip():
@@ -285,6 +296,7 @@ def run_ludusavi_restore(
     source_dir: Path,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     steam_user: str | None = "gamer",
+    timeout_sec: int = 60,
 ) -> tuple[bool, list[str]]:
     """Restore saves from Ludusavi backup directory as gamer user."""
     warnings: list[str] = []
@@ -297,12 +309,18 @@ def run_ludusavi_restore(
     if steam_user:
         _chown_recursive(source_dir, steam_user)
     cmd = _wrap_as_user(["ludusavi", "restore", "--force", "--api", "--path", str(source_dir)], steam_user)
-    res = run_cmd(
-        cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        res = run_cmd(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        warnings.append(f"ludusavi restore timed out after {timeout_sec}s; skipping Ludusavi restore")
+        return False, warnings
     if res.returncode != 0:
         warnings.append(f"ludusavi restore exited with {res.returncode}: {res.stderr.strip()}")
         return False, warnings

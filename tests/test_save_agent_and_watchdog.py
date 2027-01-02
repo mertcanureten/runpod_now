@@ -9,8 +9,11 @@ from runpod_now.agent.save_agent import (
     create_backup_snapshot,
     graceful_shutdown_steam,
     hydrate_from_snapshot,
+    run_ludusavi_backup,
+    run_ludusavi_restore,
 )
 from runpod_now.agent.watchdog import IdleWatchdog, WatchdogConfig
+from runpod_now.sync.transport import ParamikoTransport
 
 
 def test_graceful_shutdown_waits_for_steam_exit() -> None:
@@ -106,3 +109,88 @@ def test_watchdog_triggers_backup_and_self_terminate_on_idle(tmp_path: Path) -> 
     reason = wd.check_once()
     assert reason is not None and "idle_timeout" in reason
     assert events == ["backup:emergency.tar.gz", "terminate:pod_999"]
+
+
+def test_ludusavi_uses_devnull_stdin_and_handles_timeout(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/ludusavi" if name == "ludusavi" else None)
+    recorded: list[dict[str, object]] = []
+
+    def fake_timeout_run(cmd, **kwargs):
+        recorded.append({"cmd": cmd, "stdin": kwargs.get("stdin"), "timeout": kwargs.get("timeout")})
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+
+    backup_dir = tmp_path / "ludusavi_backup"
+    games, b_warnings = run_ludusavi_backup(
+        backup_dir,
+        run_cmd=fake_timeout_run,
+        steam_user=None,
+        timeout_sec=12,
+    )
+    assert games == []
+    assert any("timed out after 12s" in w for w in b_warnings)
+
+    ok, r_warnings = run_ludusavi_restore(
+        backup_dir,
+        run_cmd=fake_timeout_run,
+        steam_user=None,
+        timeout_sec=15,
+    )
+    assert ok is False
+    assert any("timed out after 15s" in w for w in r_warnings)
+
+    assert len(recorded) == 2
+    assert recorded[0]["stdin"] is subprocess.DEVNULL
+    assert recorded[0]["timeout"] == 12
+    assert recorded[1]["stdin"] is subprocess.DEVNULL
+    assert recorded[1]["timeout"] == 15
+
+
+def test_paramiko_transport_closes_stdin_and_shuts_down_write() -> None:
+    events: list[str] = []
+
+    class FakeChannel:
+        def shutdown_write(self) -> None:
+            events.append("shutdown_write")
+
+        def recv_exit_status(self) -> int:
+            events.append("recv_exit_status")
+            return 0
+
+        def close(self) -> None:
+            events.append("channel_close")
+
+    class FakeStdin:
+        def close(self) -> None:
+            events.append("stdin_close")
+
+    class FakeStream:
+        def __init__(self, data: bytes, channel: FakeChannel | None = None) -> None:
+            self._data = data
+            self.channel = channel
+
+        def read(self) -> bytes:
+            events.append("read")
+            return self._data
+
+    class FakeClient:
+        def exec_command(self, _command: str, timeout: int = 180):
+            events.append(f"exec:{timeout}")
+            ch = FakeChannel()
+            return FakeStdin(), FakeStream(b"ok", ch), FakeStream(b"")
+
+    transport = ParamikoTransport(host="127.0.0.1", port=22)
+    transport._connect = lambda: FakeClient()  # type: ignore[method-assign]
+    res = transport.run("echo ok", timeout_sec=42)
+
+    assert res.exit_code == 0
+    assert res.stdout == "ok"
+    assert events.index("stdin_close") < events.index("read")
+    assert events.index("shutdown_write") < events.index("read")
+    assert "channel_close" in events
+
+
+def test_dockerfile_prewarms_ludusavi_manifest() -> None:
+    dockerfile = (Path(__file__).resolve().parents[1] / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    assert "ludusavi manifest update" in dockerfile

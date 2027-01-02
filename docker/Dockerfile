@@ -143,6 +143,9 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/launch-steam.sh /usr/local/bin/entrypoint.sh && \
     chown -R gamer:gamer /home/gamer/.config/sunshine /home/gamer/.config/ludusavi
 
+# Pre-download Ludusavi's PCGamingWiki manifest at build time so pod shutdown backups finish in ~3-5s
+RUN su - gamer -c "ludusavi manifest update </dev/null" || true
+
 # SSH (22), Moonlight/Sunshine TCP (47984, 47989, 47990, 48010) & UDP (47998-48000, 48010)
 EXPOSE 22/tcp 47984/tcp 47989/tcp 47990/tcp 48010/tcp 47998/udp 47999/udp 48000/udp 48010/udp
 

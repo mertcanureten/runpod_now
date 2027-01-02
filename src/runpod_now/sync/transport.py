@@ -108,10 +108,24 @@ class ParamikoTransport:
     def run(self, command: str, timeout_sec: int = 180) -> CommandResult:
         with self._lock:
             client = self._connect()
-            _, stdout, stderr = client.exec_command(command, timeout=timeout_sec)
-            out_text = stdout.read().decode("utf-8", errors="replace")
-            err_text = stderr.read().decode("utf-8", errors="replace")
-            exit_code = stdout.channel.recv_exit_status()
+            stdin, stdout, stderr = client.exec_command(command, timeout=timeout_sec)
+            try:
+                stdin.close()
+            except Exception:
+                pass
+            try:
+                stdout.channel.shutdown_write()
+            except Exception:
+                pass
+            try:
+                out_text = stdout.read().decode("utf-8", errors="replace")
+                err_text = stderr.read().decode("utf-8", errors="replace")
+                exit_code = stdout.channel.recv_exit_status()
+            finally:
+                try:
+                    stdout.channel.close()
+                except Exception:
+                    pass
             return CommandResult(exit_code=exit_code, stdout=out_text, stderr=err_text)
 
     def upload_file(self, local_path: Path, remote_path: str) -> None:
