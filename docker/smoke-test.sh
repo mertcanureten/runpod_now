@@ -27,6 +27,12 @@ trap cleanup EXIT
 
 # `! cmd` never trips `set -e`, so negative checks need an explicit failure.
 refute() { if "$@"; then echo "unexpected success: $*"; exit 1; fi; }
+# `cmd | grep -q` fails under pipefail when grep stops reading early, so compare the whole output.
+expect() {
+    local want="$1" out; shift
+    out="$("$@" 2>&1)" || { echo "$out" | tail -40; echo "command failed: $*"; exit 1; }
+    [[ "$out" == *"$want"* ]] || { echo "$out" | tail -40; echo "missing in output: $want"; exit 1; }
+}
 in_pod() { docker exec "$NAME" "$@"; }
 stage() { in_pod cat /tmp/runpod_now/game_status.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["stage"])' 2>/dev/null || true; }
 
@@ -52,21 +58,20 @@ sleep 15
 refute in_pod grep -qE 'tick failed|error' /tmp/runpod_now/game_agent.log
 
 echo "--- Proton runs a Windows program without a container runtime"
-in_pod su - gamer -c '
+expect proton-Windows_NT in_pod su - gamer -c '
     export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.local/share/Steam STEAM_COMPAT_DATA_PATH=/tmp/smoke-prefix
     mkdir -p "$STEAM_COMPAT_DATA_PATH"
-    timeout 120 "$STEAM_COMPAT_CLIENT_INSTALL_PATH/compatibilitytools.d/runpod-proton/proton" run cmd /c "echo proton-works"' \
-    2>/dev/null | grep -q proton-works
+    timeout 120 "$STEAM_COMPAT_CLIENT_INSTALL_PATH/compatibilitytools.d/runpod-proton/proton" run cmd /c "echo proton-%OS%"'
 
 echo "--- stream relay starts once and runs unprivileged"
 first="$(in_pod $AGENT.stream_relay ensure)"
 [[ "$first" == "$(in_pod $AGENT.stream_relay ensure)" ]]
-in_pod bash -c 'ps -eo user,args | grep "[s]tream_relay serve" | grep -q "^nobody"'
+expect nobody in_pod bash -c 'ps -eo user,args | grep "[s]tream_relay serve"'
 
 echo "--- backup shuts Steam down cleanly and it stays closed"
 in_pod $AGENT.save_agent backup --output /tmp/backup.tar.gz --graceful-shutdown --steam-wait-sec 60 --sync-steam-config \
     | tail -1 | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["warnings"]); assert r["steam_cloud_synced"]'
-in_pod tar -tzf /tmp/backup.tar.gz | grep -q steam_config/machine-id
+expect steam_config/machine-id in_pod tar -tzf /tmp/backup.tar.gz
 sleep 4
 refute in_pod pgrep -x steam
 
