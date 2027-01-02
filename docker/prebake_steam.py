@@ -1,7 +1,8 @@
 """Install the current 64-bit Steam client into the image (runs as `gamer` during docker build).
 
-Pass 1 lets Valve's bootstrapper download the client. Pass 2 starts it exactly as production does and
-waits for the UI process, so an image whose Steam cannot open its window fails to build.
+Pass 1 lets Valve's 32-bit bootstrapper install its package, which already contains the 64-bit client
+and runtime. Pass 2 starts that client exactly as production does; it then updates itself to its own
+package. An image whose Steam cannot open its window fails to build.
 """
 
 from __future__ import annotations
@@ -19,7 +20,24 @@ HOME = Path.home()
 ROOT = HOME / ".local/share/Steam"
 SHIM = HOME / ".local/share/runpod_now/steamrt"
 LOG = Path("/tmp/prebake-steam.log")
+STARTED = time.monotonic()
 CHECK = ROOT / "ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-check-requirements"
+
+
+def report(message: str) -> None:
+    print(f"[{time.monotonic() - STARTED:5.0f}s] {message}", flush=True)
+
+
+def report_bootstrap_progress(seen: list[int]) -> None:
+    """Echo the updater's own milestones, so that a stuck build shows where it is stuck."""
+    try:
+        lines = (ROOT / "logs/bootstrap_log.txt").read_text(errors="replace").splitlines()
+    except OSError:
+        return
+    for line in lines[seen[0] :]:
+        if any(word in line for word in ("Complete", "Extracting", "Installing", "launching", "rror")):
+            report(line)
+    seen[0] = len(lines)
 
 
 def steam_env_vars() -> dict[str, str]:
@@ -41,24 +59,27 @@ def kill_steam() -> None:
     time.sleep(1)
 
 
-def client_installed() -> bool:
-    return (ROOT / "package/steam_client_steamrt64.installed").is_file() and steam_env.ensure_client_runtime_shim(
-        ROOT, SHIM
+def bootstrap_installed() -> bool:
+    return (
+        (ROOT / "package/steam_client_ubuntu12.installed").is_file()
+        and os.access(ROOT / "steamrt64/steam", os.X_OK)
+        and steam_env.ensure_client_runtime_shim(ROOT, SHIM)
     )
 
 
 def download_client() -> None:
     env = steam_env_vars()
     env.pop("STEAM_RUNTIME_STEAMRT")
-    deadline = time.monotonic() + 900
-    proc = start(env)
+    deadline = time.monotonic() + 240
+    proc, seen = start(env), [0]
     while time.monotonic() < deadline:
         # The legacy bootstrapper refuses to run without user namespaces; this is its only check.
         if CHECK.exists() and steam_env.SHIM_MARKER not in CHECK.read_text(errors="replace")[:200]:
             CHECK.unlink()
             CHECK.write_text(f"#!/bin/sh\n# {steam_env.SHIM_MARKER}\nexit 0\n")
             CHECK.chmod(0o755)
-        if client_installed():
+        report_bootstrap_progress(seen)
+        if bootstrap_installed():
             time.sleep(3)
             kill_steam()
             return
@@ -72,9 +93,11 @@ def download_client() -> None:
 def verify_client() -> None:
     steam_env.ensure_client_runtime_shim(ROOT, SHIM)
     start(steam_env_vars())
-    deadline, ready_since = time.monotonic() + 180, None
+    deadline, ready_since, seen = time.monotonic() + 300, None, [0]
+    updated = ROOT / "package/steam_client_steamrt64.installed"
     while time.monotonic() < deadline:
-        ready = any("steamwebhelper" in c and "--type=renderer" in c for _, c in steam_env.iter_process_cmdlines())
+        report_bootstrap_progress(seen)
+        ready = updated.is_file() and any("steamwebhelper" in c and "--type=renderer" in c for _, c in steam_env.iter_process_cmdlines())
         ready_since = (ready_since or time.monotonic()) if ready else None
         if ready_since and time.monotonic() - ready_since > 12:
             subprocess.run(["/usr/bin/steam", "-shutdown"], env=steam_env_vars(), check=False, timeout=30)
@@ -97,9 +120,9 @@ def main() -> None:
     time.sleep(2)
     try:
         download_client()
-        print("client downloaded", flush=True)
+        report("bootstrap package installed")
         verify_client()
-        print("client UI verified", flush=True)
+        report("64-bit client updated, UI stayed up")
     except BaseException:
         for log in (LOG, ROOT / "logs/bootstrap_log.txt"):
             if log.exists():
