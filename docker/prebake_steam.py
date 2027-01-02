@@ -47,6 +47,26 @@ def steam_env_vars() -> dict[str, str]:
     return steam_env.steam_client_env(SHIM, {**os.environ, "DISPLAY": ":98", "XDG_RUNTIME_DIR": str(runtime)})
 
 
+def start_desktop() -> list[subprocess.Popen[bytes]]:
+    """Start what entrypoint.sh provides on a pod; Steam exits at once without a session D-Bus."""
+    env = steam_env_vars()
+    bus = env["DBUS_SESSION_BUS_ADDRESS"].removeprefix("unix:path=")
+    procs = [
+        subprocess.Popen(["Xvfb", ":98", "-screen", "0", "1280x720x24", "-noreset"], stderr=subprocess.DEVNULL),
+        subprocess.Popen(["dbus-daemon", "--session", f"--address=unix:path={bus}", "--nofork", "--nopidfile"]),
+    ]
+    deadline = time.monotonic() + 15
+    while not (Path("/tmp/.X11-unix/X98").exists() and Path(bus).exists()):
+        if time.monotonic() > deadline:
+            raise SystemExit("X server or session D-Bus did not start")
+        time.sleep(0.1)
+    return [*procs, subprocess.Popen(["openbox"], env=env, stderr=subprocess.DEVNULL)]
+
+
+def steam_alive() -> bool:
+    return any("share/Steam/" in cmd or "/usr/bin/steam" in cmd for _, cmd in steam_env.iter_process_cmdlines())
+
+
 def start(env: dict[str, str]) -> subprocess.Popen[bytes]:
     with LOG.open("ab") as log:
         return subprocess.Popen(
@@ -94,10 +114,15 @@ def download_client() -> None:
 def verify_client() -> None:
     steam_env.ensure_client_runtime_shim(ROOT, SHIM)
     start(steam_env_vars())
-    deadline, ready_since, seen = time.monotonic() + 300, None, [0]
+    deadline, ready_since, seen = time.monotonic() + 180, None, [0]
+    last_alive = time.monotonic()
     updated = ROOT / "package/steam_client_steamrt64.installed"
     while time.monotonic() < deadline:
         report_bootstrap_progress(seen)
+        if steam_alive():
+            last_alive = time.monotonic()
+        elif time.monotonic() - last_alive > 10:
+            raise SystemExit("Steam exited instead of showing its window")
         ready = updated.is_file() and steam_env.steam_window_visible(steam_env_vars())
         ready_since = (ready_since or time.monotonic()) if ready else None
         if ready_since and time.monotonic() - ready_since > 12:
@@ -117,8 +142,7 @@ def clean() -> None:
 
 
 def main() -> None:
-    xvfb = subprocess.Popen(["Xvfb", ":98", "-screen", "0", "1280x720x24"], stderr=subprocess.DEVNULL)
-    time.sleep(2)
+    desktop = start_desktop()
     try:
         download_client()
         report("bootstrap package installed")
@@ -134,7 +158,8 @@ def main() -> None:
         raise
     finally:
         kill_steam()
-        xvfb.terminate()
+        for proc in reversed(desktop):
+            proc.terminate()
     clean()
 
 

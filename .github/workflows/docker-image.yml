@@ -66,6 +66,7 @@ jobs:
           platforms: linux/amd64
           push: true
           provenance: false
+          shm-size: 2g
           tags: ${{ steps.name.outputs.image }}
           build-args: |
             STEAM_CLIENT_EPOCH=${{ steps.name.outputs.epoch }}

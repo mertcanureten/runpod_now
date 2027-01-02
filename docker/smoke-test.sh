@@ -30,7 +30,8 @@ refute() { if "$@"; then echo "unexpected success: $*"; exit 1; fi; }
 in_pod() { docker exec "$NAME" "$@"; }
 stage() { in_pod cat /tmp/runpod_now/game_status.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["stage"])' 2>/dev/null || true; }
 
-docker run -d --name "$NAME" -e ENABLE_SELF_TERMINATE=0 "$IMAGE" >/dev/null
+# RunPod gives pods a large /dev/shm; Docker's 64 MB default would crash Steam's browser.
+docker run -d --name "$NAME" --shm-size=2g -e ENABLE_SELF_TERMINATE=0 "$IMAGE" >/dev/null
 for _ in $(seq 1 60); do in_pod test -S /tmp/.X11-unix/X99 && in_pod pgrep -x sshd >/dev/null && break; sleep 0.5; done
 
 echo "--- user namespaces are blocked, as on RunPod"
